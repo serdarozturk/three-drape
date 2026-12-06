@@ -191,6 +191,10 @@ export class GpuSolver implements SolverBackend {
   private meanEdge: number;
   private longestRest: number;
   private longestSeen = 0;
+  /** The largest distance a vertex moved per substep between the last two readbacks; unknown at first. */
+  private travel: number | undefined;
+  private lastRead: Float32Array | null = null;
+  private stepsSinceRead = 0;
   private cached: Float32Array | null = null;
   private generation = 0;
   private paramsData = new ArrayBuffer(PARAMS_BYTES);
@@ -503,7 +507,8 @@ export class GpuSolver implements SolverBackend {
     if (colliders.length > MAX_COLLIDERS) throw new Error(`three-drape: at most ${MAX_COLLIDERS} colliders are supported`);
     const f = new Float32Array(this.paramsData), u = new Uint32Array(this.paramsData);
     const { model } = this;
-    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders);
+    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
+      this.travel, params.dt);
     const longest = Math.max(STRETCH_MARGIN * this.longestRest, OBSERVED_MARGIN * this.longestSeen);
     this.queryRadius = settings.radius;
     this.contactOn = params.selfContact;
@@ -585,6 +590,7 @@ export class GpuSolver implements SolverBackend {
     this.device.queue.submit([encoder.finish()]);
     this.cached = null;
     this.generation++;
+    this.stepsSinceRead++;
   }
 
   readPositions(): Promise<Float32Array> {
@@ -618,6 +624,16 @@ export class GpuSolver implements SolverBackend {
         longest = Math.max(longest, (out[a] - out[b]) ** 2 + (out[a + 1] - out[b + 1]) ** 2 + (out[a + 2] - out[b + 2]) ** 2);
       }
       this.longestSeen = Math.sqrt(longest);
+      if (this.lastRead && this.stepsSinceRead > 0) {
+        let moved = 0;
+        const last = this.lastRead;
+        for (let i = 0; i < out.length; i += 3) {
+          moved = Math.max(moved, (out[i] - last[i]) ** 2 + (out[i + 1] - last[i + 1]) ** 2 + (out[i + 2] - last[i + 2]) ** 2);
+        }
+        this.travel = Math.sqrt(moved) / this.stepsSinceRead;
+      }
+      this.lastRead = out;
+      this.stepsSinceRead = 0;
       if (generation === this.generation) this.cached = out;
       return out;
     });
@@ -640,6 +656,9 @@ export class GpuSolver implements SolverBackend {
     this.writeLogScale();
     this.wanted = this.longestRow = 0;
     this.longestSeen = 0;
+    this.travel = undefined;
+    this.lastRead = null;
+    this.stepsSinceRead = 0;
     this.cached = null;
     this.generation++;
   }

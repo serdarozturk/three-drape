@@ -160,7 +160,9 @@ Two things differ from the reference. It re-detects in the middle of a substep a
 uses up that allowance; here detection happens once per substep, so the allowance is also a
 speed limit: 2.5 m/s at the default 2 cm query radius and 300 substeps per second, less on fine
 meshes (the automatic radius is 0.6 mean edge lengths there) or with longer substeps; raise
-`selfContactQueryRadius` to trade speed for more pairs. A sphere moving faster than that limit
+`selfContactQueryRadius` to trade speed for more pairs. The automatic radius also shrinks for slow
+cloth, down to 3 contact radii: it allows 1.5 times what the fastest vertex moved per substep in
+the last frame plus a gain of 0.3 m/s, so the limit rises from frame to frame as the cloth speeds up. A sphere moving faster than that limit
 would pass through the cloth it pushes, so the automatic radius grows with the fastest sphere, up
 to three times. In the demo scene the cloth stayed outside a sphere oscillating at up to 1.5 m/s;
 at 3 m/s one vertex got 2.5 mm inside (72 mm without the growth) while the pair count rose from
@@ -272,6 +274,34 @@ reference solver.
 
 For scale: the authors' demo of this scene (three sheets, 2 883 vertices, cloth-cloth contact, 5
 iterations at 300 Hz) ran at 0.42x real time on the same machine.
+
+`sheets` (or `?layers=`) drops up to four sheets at once, stacked 8 mm apart as in the authors'
+demo. They are one mesh, since two `addCloth` cloths do not see each other. Measured with steps
+run back to back, 5 substeps a frame:
+
+| sheets | vertices | contact pairs | frame | real time |
+| --- | --- | --- | --- | --- |
+| 1 | 961 | 2 100 | 21 ms | 0.79x |
+| 2 | 1 922 | 41 500 | 36 ms | 0.46x |
+| 3 | 2 883 | 62 000 | 53 ms | 0.31x |
+
+After 8 s on the sphere no edge of three sheets passed through a triangle, of its own sheet or
+another. The authors' demo of the same three sheets advanced 0.40 s of simulation per second on
+this machine (8.1 ms per substep, about 215 000 pairs); it draws every substep, so it looks smooth
+while running slower than real time. Here a substep of three sheets takes 10.6 ms, and 6.8 ms with
+cloth-cloth contact off: the difference to the authors' demo is in contact, not in the network.
+
+Where contact's time goes (three sheets at rest, 114 000 pairs, per substep of 5 iterations):
+detection 1.9 ms, the pair forces and their gathering 2.0 ms, the Divide-and-Truncate planes
+2.3 ms. All three grow with the number of listed pairs, and that grows with the query radius. The
+automatic radius therefore follows the cloth's speed now (see `contactSettings`): 2 cm while it
+falls, 6 mm once it lies still, which halves the pairs and took the substep from 13.2 to 10.6 ms.
+The rows for one and two sheets above were measured before that change.
+
+At 60 substeps per second the demo makes the cloth 4 mm thick instead of 2 (and the collider's
+contact layer 1 cm, as before). With 2 mm, three sheets on the sphere did not come to rest but
+climbed upwards in waves: gravity moves a sheet 2.7 mm in a 60 Hz step, more than the gap to the
+sheet below. 3 mm was enough in that scene, 10 iterations instead of 5 as well.
 
 Cloth-cloth contact can be switched off in the demo's panel to see the difference: folds that land
 on each other then pass through one another and leave hard creases where the sheet piles up.

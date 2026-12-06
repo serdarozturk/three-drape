@@ -57,6 +57,7 @@ async function main() {
   const settings = {
     backend: query.get('backend') ?? 'auto',
     resolution: Number(query.get('n') ?? 30),
+    layers: Math.max(1, Math.min(4, Number(query.get('layers') ?? 1))),
     stepsPerSecond: 300,
     pinCorners: false,
     substepsPerFrame: 5,
@@ -141,7 +142,8 @@ async function main() {
   };
   insetColliders();
 
-  const clothMaterial = new THREE.MeshStandardMaterial({ color: 0xd9573f, roughness: 0.8, side: THREE.DoubleSide });
+  const clothMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide });
+  const layerColors = [0xd9573f, 0x3f8fd9, 0xe0b23c, 0x4fae6a];
   let cloth: DrapeCloth | null = null;
   let building = false;
 
@@ -155,15 +157,33 @@ async function main() {
       cloth = null;
     }
     insetColliders();
+    // Sheets only collide with each other as parts of one mesh, so the layers are one geometry:
+    // each sheet 8 mm above the last, in a colour of its own (as in the authors' demo).
     const n = settings.resolution;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(sheetSide, sheetSide, n, n).rotateX(-Math.PI / 2), clothMaterial);
+    const geometry = new THREE.BufferGeometry();
+    const positions: number[] = [], colors: number[] = [], indices: number[] = [], corners: number[] = [];
+    for (let layer = 0; layer < settings.layers; layer++) {
+      const sheet = new THREE.PlaneGeometry(sheetSide, sheetSide, n, n).rotateX(-Math.PI / 2).translate(0, 0.008 * layer, 0);
+      const base = positions.length / 3;
+      const color = new THREE.Color(layerColors[layer % layerColors.length]);
+      positions.push(...sheet.getAttribute('position').array);
+      for (let i = 0; i < sheet.getAttribute('position').count; i++) colors.push(color.r, color.g, color.b);
+      for (const i of sheet.getIndex()!.array) indices.push(base + i);
+      corners.push(base, base + n); // the two ends of the sheet's first row
+      sheet.dispose();
+    }
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, clothMaterial);
     mesh.position.set(0, 2 * sphereRadius + 0.1, 0);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     scene.add(mesh);
     try {
       cloth = await drape.addCloth(mesh, {
-        pin: settings.pinCorners ? (p) => p.z < -sheetSide / 2 + 0.01 && Math.abs(Math.abs(p.x) - sheetSide / 2) < 0.01 : undefined,
+        pin: settings.pinCorners ? corners : undefined,
       });
       Object.assign(cloth.material, materialSettings);
     } catch (error) {
@@ -175,14 +195,20 @@ async function main() {
   const materialSettings = { density: 0.4, stretchStiffness: 20, areaStiffness: 40, bendStiffness: 3e-3, friction: 0.6 };
   const gui = new GUI({ title: 'three-drape' });
   gui.add(settings, 'resolution', [16, 30, 48, 64, 96, 128]).name('grid resolution').onChange(rebuild);
+  gui.add(settings, 'layers', [1, 2, 3, 4]).name('sheets').onChange(rebuild);
   gui.add(settings, 'pinCorners').name('pin two corners').onChange(rebuild);
   const solverFolder = gui.addFolder('solver');
   // At 60 Hz a falling cloth lands several centimetres inside a 2 mm contact layer and the solve
   // diverges (see README, "Stability"), so the coarse steps get a thicker layer.
   const contactLayer: Record<number, number> = { 300: 0.002, 120: 0.004, 60: 0.01 };
+  // Stacked sheets need a thicker cloth as well at 60 Hz: gravity moves a sheet 2.7 mm in such a
+  // step, more than a 2 mm gap to the sheet below, and on the sphere three sheets then climbed
+  // upwards in waves instead of coming to rest.
+  const clothLayer: Record<number, number> = { 300: 0.002, 120: 0.002, 60: 0.004 };
   solverFolder.add(settings, 'stepsPerSecond', [300, 120, 60]).name('substeps / second').onChange((rate: number) => {
     drape.params.dt = 1 / rate;
     drape.params.contactRadius = contactLayer[rate];
+    drape.params.selfContactRadius = clothLayer[rate];
     settings.substepsPerFrame = Math.round(rate / 60);
     insetColliders();
     gui.controllersRecursive().forEach((controller) => controller.updateDisplay());

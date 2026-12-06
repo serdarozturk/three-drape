@@ -253,6 +253,12 @@ export function edgeLengths(model: ClothModel): { mean: number; longest: number 
 
 /** The automatic query radius grows at most this much to keep up with a fast collider. */
 const MAX_QUERY_GROWTH = 3;
+/**
+ * The budget of slow cloth: this many times what its fastest vertex moved in a substep lately, plus
+ * a gain in speed of this many m/s (gravity adds 0.16 m/s in a 60 Hz frame).
+ */
+const TRAVEL_MARGIN = 1.5;
+const TRAVEL_GAIN = 0.3;
 /** Cloth pushed by a collider may move this much faster than the collider itself. */
 const COLLIDER_MARGIN = 1.3;
 
@@ -265,20 +271,31 @@ const COLLIDER_MARGIN = 1.3;
  * moves further than that would pass through the cloth it pushes. The automatic radius therefore
  * grows with the fastest collider, up to MAX_QUERY_GROWTH times (more pairs while it lasts).
  *
+ * The other way round, cloth that moves slowly needs no 2 cm of room, and every pair within the
+ * radius costs time in every iteration. Given `travel`, the largest distance a vertex moved in one
+ * of the last substeps, the automatic radius shrinks to what that speed needs (see TRAVEL_MARGIN),
+ * down to 3 contact radii. The budget is then a speed limit that rises from frame to frame.
+ *
  * Rings: neighbouring triangles of a coarse mesh are far apart at rest, so they can be contact
  * pairs (1 = skip only pairs that share a vertex) and a fold cannot pass through its own
  * neighbours. On a fine mesh they would always be in contact, so the reference's two rings apply.
  */
 export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number,
-                                colliders: ColliderData[] = []) {
+                                colliders: ColliderData[] = [], travel?: number, dt = 1 / 300) {
   let radius = queryRadius;
   if (!(radius > 0)) {
-    radius = Math.max(Math.min(0.02, 0.6 * meanEdge), 3 * contactRadius);
+    const full = Math.max(Math.min(0.02, 0.6 * meanEdge), 3 * contactRadius);
+    radius = full;
+    // Slow cloth needs less: a budget of what it lately moved per substep, with room to speed up.
+    if (travel !== undefined) {
+      const needed = (TRAVEL_MARGIN * travel + TRAVEL_GAIN * dt) / (DAT_GAMMA * 0.5);
+      radius = Math.min(full, Math.max(needed, 3 * contactRadius));
+    }
     // Mesh colliders are left out: their fastest vertex (a hand, a foot) is rarely the one touching
     // the cloth, and a larger radius on a dense garment multiplies the number of pairs.
     let fastest = 0;
     for (const collider of colliders) fastest = Math.max(fastest, Math.hypot(...collider.motion));
-    radius = Math.min(Math.max(radius, (COLLIDER_MARGIN * fastest) / (DAT_GAMMA * 0.5)), MAX_QUERY_GROWTH * radius);
+    radius = Math.min(Math.max(radius, (COLLIDER_MARGIN * fastest) / (DAT_GAMMA * 0.5)), MAX_QUERY_GROWTH * full);
   }
   const rings = meanEdge > 6 * contactRadius ? 1 : 2;
   return { radius, rings, budget: DAT_GAMMA * radius * 0.5 };

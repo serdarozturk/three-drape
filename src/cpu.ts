@@ -447,7 +447,10 @@ export class CpuSolver implements SolverBackend {
     let contacts: ContactTracker | undefined;
     if (params.selfContact) {
       contacts = this.contacts;
-      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders);
+      let fastest = 0;
+      for (let i = 0; i < n * 3; i += 3) fastest = Math.max(fastest, Math.hypot(this.velocity[i], this.velocity[i + 1], this.velocity[i + 2]));
+      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
+        fastest * params.dt, params.dt);
       contacts.rings = settings.rings;
       contacts.detect(this.positions, settings.radius);
     } else {
