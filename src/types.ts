@@ -126,8 +126,8 @@ export interface SolverBackend {
   readPositions(): Promise<Float32Array>;
   /** Overwrite pin targets (xyz per vertex; only pinned vertices are read). */
   setPinTargets(targets: Float32Array): void;
-  /** Reset positions to the given state, with zero velocity and fresh optimizer history. */
-  reset(positions: Float32Array): void;
+  /** Reset positions to the given state, at rest unless velocities are given, with fresh optimizer history. */
+  reset(positions: Float32Array, velocities?: Float32Array): void;
   dispose(): void;
 }
 

@@ -4,11 +4,12 @@
  *  2. a mirrored mesh (negative scale) still has its outside outside
  *  3. `margin` moves the contact surface out by that distance
  *  4. SmoothSurface: the finer mesh drawn in place of a cloth
+ *  5. cutAlong, and the `start` option of addCloth
  */
 import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { queryBody, type BodyFrame, type BodyMesh } from '../src/body';
-import { Drape, SmoothSurface } from '../src/index';
+import { Drape, SmoothSurface, cutAlong } from '../src/index';
 import { parseWeights } from '../src/weights';
 
 const file = readFileSync(new URL('../public/nedo-weights.bin', import.meta.url));
@@ -129,6 +130,46 @@ async function world() {
     && nearest > 0.19 && farthest <= 0.2 + 1e-6,
     `flat sheet: ${fine.count} vertices and ${triangles} triangles from 24 and 30, ${offPlane.toExponential(1)} m off its plane; ` +
     `sphere of radius 200 mm: ${(nearest * 1000).toFixed(2)} to ${(farthest * 1000).toFixed(2)} mm`);
+}
+
+// 5. Cutting a mesh open, and a cloth that starts somewhere else than at rest.
+{
+  // A 4 x 4 sheet: PlaneGeometry numbers its 5 x 5 vertices row by row.
+  const sheet = new THREE.PlaneGeometry(1, 1, 4, 4);
+  const faces = sheet.getIndex()!.array;
+  const pieces = (count: number, triangles: ArrayLike<number>) => {
+    const group = Array.from({ length: count }, (_, v) => v);
+    const find = (v: number): number => (group[v] === v ? v : (group[v] = find(group[v])));
+    for (let t = 0; t < triangles.length; t += 3) {
+      group[find(triangles[t])] = find(triangles[t + 1]);
+      group[find(triangles[t + 1])] = find(triangles[t + 2]);
+    }
+    return new Set(Array.from({ length: count }, (_, v) => find(v))).size;
+  };
+  const across = cutAlong(25, faces, [2, 7, 12, 17, 22]); // border to border, down the middle
+  const slit = cutAlong(25, faces, [2, 7, 12]); // from the border to the centre
+  const inner = cutAlong(25, faces, [8, 12, 16]); // inside: only the middle vertex is doubled
+  const copies = Array.from(across.source.subarray(25)).sort((a, b) => a - b).join(',');
+
+  const drape = await Drape.create({ weights, backend: 'cpu', params: { iterations: 5, gravity: [0, 0, 0] } });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2, 2, 2));
+  const count = mesh.geometry.getAttribute('position').count;
+  const positions = new Float32Array(3 * count), velocities = new Float32Array(3 * count);
+  for (let i = 0; i < count; i++) {
+    positions.set([mesh.geometry.getAttribute('position').getX(i) + 1, mesh.geometry.getAttribute('position').getY(i), 2], 3 * i);
+    velocities.set([0, 0.3, 0], 3 * i);
+  }
+  await drape.addCloth(mesh, { start: { positions, velocities } });
+  const moved = mesh.geometry.getAttribute('position');
+  const placed = Math.abs(moved.getX(0) - positions[0]) + Math.abs(moved.getZ(0) - 2);
+  for (let s = 0; s < 30; s++) await drape.step();
+  const travelled = moved.getY(0) - positions[1];
+  check('cut meshes and started cloths', pieces(across.source.length, across.faces) === 2 && across.source.length === 30 && copies === '2,7,12,17,22'
+    && pieces(slit.source.length, slit.faces) === 1 && slit.source.length === 27 && inner.source.length === 26 && pieces(26, inner.faces) === 1
+    && placed < 1e-6 && Math.abs(travelled - 0.03) < 0.003,
+    `a cut across a sheet leaves ${pieces(across.source.length, across.faces)} pieces and ${across.source.length - 25} new vertices, a slit to the centre ` +
+    `${slit.source.length - 25}, a cut inside ${inner.source.length - 25}; a cloth started at 0.3 m/s without gravity travelled ` +
+    `${(travelled * 1000).toFixed(1)} mm in 0.1 s`);
 }
 
 process.exit(failures ? 1 : 0);

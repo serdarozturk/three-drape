@@ -14,6 +14,7 @@ export type { Material, SolverParams } from './types';
 export type { OptimizerWeights } from './weights';
 export { loadWeights, parseWeights } from './weights';
 export { SmoothSurface } from './smooth';
+export { cutAlong } from './cut';
 
 export interface DrapeOptions {
   /** URL of nedo-weights.bin, its bytes, or already-parsed weights. */
@@ -39,6 +40,13 @@ export interface ClothOptions {
   material?: Partial<Material>;
   /** Vertices closer than this (in mesh units) are welded into one simulated vertex. Default 1e-5. */
   weldTolerance?: number;
+  /**
+   * Where the cloth is and how it moves when it is added, if not at rest in the shape of the
+   * mesh: world positions, and optionally velocities, three numbers per vertex of the mesh's
+   * position attribute. The mesh's geometry is still the cloth's rest shape; it is moved to these
+   * positions. This is how a cloth carries on after its mesh was changed (see `cutAlong`).
+   */
+  start?: { positions: ArrayLike<number>; velocities?: ArrayLike<number> };
 }
 
 export class SphereCollider {
@@ -231,12 +239,12 @@ export class DrapeCloth {
     this.pinsDirty = true;
   }
 
-  /** Back to the pose the mesh had when it was added, at rest. */
-  reset() {
+  /** Back to where the cloth was when it was added, at rest. (@internal `velocities`: per welded vertex.) */
+  reset(velocities?: Float32Array) {
     this.pinTargets.set(this.initial);
     this.pinApplied.set(this.initial);
     this.pinsDirty = false;
-    this.solver.reset(this.solverStart);
+    this.solver.reset(this.solverStart, velocities && this.compact(velocities));
     this.write(this.solverStart);
   }
 
@@ -427,8 +435,18 @@ export class Drape {
     const solver = this.backend === 'webgpu'
       ? await GpuSolver.create(this.device!, model, this.weights, part.rest, this.precision === 'float16')
       : new CpuSolver(model, this.weights, part.rest);
-    const cloth = new DrapeCloth(mesh, model, solver, vertexMap, rest, { ...DEFAULT_MATERIAL, ...options.material },
-      part.solverIndex, pinned);
+    // Per welded vertex; of the mesh vertices welded into one, the last gives its values.
+    const welded = (values: ArrayLike<number>) => {
+      const out = new Float32Array(rest.length);
+      for (let i = 0; i < vertexMap.length; i++) {
+        for (let c = 0; c < 3; c++) out[3 * vertexMap[i] + c] = values[3 * i + c];
+      }
+      return out;
+    };
+    const { start } = options;
+    const cloth = new DrapeCloth(mesh, model, solver, vertexMap, start ? welded(start.positions) : rest,
+      { ...DEFAULT_MATERIAL, ...options.material }, part.solverIndex, pinned);
+    if (start) cloth.reset(start.velocities && welded(start.velocities));
     this.cloths.push(cloth);
     return cloth;
   }

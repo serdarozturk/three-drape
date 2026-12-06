@@ -537,9 +537,9 @@ export class CpuSolver implements SolverBackend {
     this.pinTargets = Float64Array.from(targets);
   }
 
-  reset(positions: Float32Array) {
+  reset(positions: Float32Array, velocities?: Float32Array) {
     this.positions = Float64Array.from(positions);
-    this.velocity = new Float64Array(positions.length);
+    this.velocity = velocities ? Float64Array.from(velocities) : new Float64Array(positions.length);
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(this.model.vertexCount, this.weights.initialScale);
     this.contacts.reset();

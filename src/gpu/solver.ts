@@ -630,11 +630,12 @@ export class GpuSolver implements SolverBackend {
     this.device.queue.writeBuffer(this.buffers.vstatic, 0, this.vstatic as GPUAllowSharedBufferSource);
   }
 
-  reset(positions: Float32Array) {
+  reset(positions: Float32Array, velocities?: Float32Array) {
     const { queue } = this.device;
     const zeros = new Float32Array(this.vertexCount * 4);
     queue.writeBuffer(this.buffers.pos, 0, toVec4(positions) as GPUAllowSharedBufferSource);
-    for (const name of ['vel', 'lastGradient', 'lastUpdate']) queue.writeBuffer(this.buffers[name], 0, zeros);
+    queue.writeBuffer(this.buffers.vel, 0, (velocities ? toVec4(velocities) : zeros) as GPUAllowSharedBufferSource);
+    for (const name of ['lastGradient', 'lastUpdate']) queue.writeBuffer(this.buffers[name], 0, zeros);
     this.setPinTargets(positions);
     this.writeLogScale();
     this.wanted = this.longestRow = 0;
