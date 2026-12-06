@@ -125,6 +125,13 @@ against finite differences, and a drape test.
 - `cloth.setPinPosition(index, worldPosition)` moves a pinned vertex; `cloth.reset()` restores the
   start pose. A pin moved between two `step()` calls travels evenly over the substeps, like a
   collider, so pins can follow an animated character.
+- `new SmoothSurface(cloth.mesh, levels)` makes a finer mesh to draw in place of a cloth (Loop
+  subdivision, four triangles out of one per level): hide the cloth's own mesh, add
+  `surface.mesh` to the scene and call `surface.update()` after every step. The solver's cost
+  grows with the cloth's vertex count and this lets a cloth be simulated coarse and drawn smooth.
+  It rounds off the coarse folds and adds none of its own; the fine mesh has no UVs, and where
+  the cloth is curved it lies slightly inside it (2 to 4 mm on a sphere of radius 20 cm made of
+  3 cm triangles), which the collision margin has to cover.
 
 Units are metres, kilograms and seconds.
 
@@ -293,6 +300,22 @@ pinned share of the cloth grew, which the pretrained optimizer does not take wel
 "Cloth-cloth contact"). Since then hems from 0.3 to 0.9 m stayed whole in walk and run. Triangles
 left out this way take no part in cloth-cloth contact.
 
+The picture is drawn between finished steps (`smooth playback` in the solver folder, `&blend=0`
+in the URL to switch it off). A step of 20 ms does not fit the display's 16.7 ms, so without it
+finished steps reach the screen unevenly: at 56 segments, 50 of 300 display frames repeated the
+frame before them, at irregular moments, which shows as stutter in the run. With it none did, at
+the cost of about a step and a half of delay; the motion still plays at the solver's pace (about
+0.8 of real time there). The time a step takes turned out not to depend on the animation or on the
+hands: 21.3 ms running against 20.7 ms standing, the same with the hands held 15 cm further out
+(`&gap=0.15`) and 20.0 ms with the body's contact switched off.
+
+`quality` sets the two controls below it: `low` simulates 32 segments around the waist and draws
+them subdivided twice, `medium` 40 and `high` 56, both subdivided once (`?quality=medium` in the
+URL as well). `smoothing levels` 0 draws the simulated mesh itself. Walking, a frame took 18.6 ms
+at `high` (17.8 ms unsmoothed), 14.8 ms at `medium` and 14.2 ms at `low`: `medium` is the first to
+fit a 60 Hz frame, and `low` gains little over it because its wider collision margin makes the
+collider query dearer.
+
 Changing the resolution also sets the collision margin, 6 mm at 56 segments and growing with the
 square of the edge length (12 mm at 40): only cloth vertices collide, so coarser cloth cuts
 deeper across a knee.
@@ -359,7 +382,7 @@ skirt for a frame in the run, because only cloth vertices collide.
   mesh sphere keeps the clearance it has over the analytic one. Through the public API
   (`test/mesh.test.ts`): a skinned two-bone arm is followed to 6e-8 m when a bone turns without
   any render in between, a mirrored sphere keeps its outside, and a 6 mm margin moves the contact
-  surface out by 6 mm.
+  surface out by 6 mm. A `SmoothSurface` of a tilted flat sheet stays in its plane and outline.
 - A sheet dropped on another sheet comes to rest 1.95 mm above it with no intersections, on both
   backends; without cloth-cloth contact it falls through.
 - The complete reference solver (Warp energies, Triton network, CUDA graphs) needs Linux and an

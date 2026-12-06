@@ -13,6 +13,7 @@ export { DEFAULT_MATERIAL, DEFAULT_PARAMS, MAX_COLLIDERS } from './types';
 export type { Material, SolverParams } from './types';
 export type { OptimizerWeights } from './weights';
 export { loadWeights, parseWeights } from './weights';
+export { SmoothSurface } from './smooth';
 
 export interface DrapeOptions {
   /** URL of nedo-weights.bin, its bytes, or already-parsed weights. */

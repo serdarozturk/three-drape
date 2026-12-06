@@ -10,7 +10,7 @@ import GUI from 'three/addons/libs/lil-gui.module.min.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ConvexHull } from 'three/addons/math/ConvexHull.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { Drape, type DrapeCloth } from '../src/index';
+import { Drape, SmoothSurface, type DrapeCloth } from '../src/index';
 
 /** Body parts the dress is fitted around; arms and hands are left out. */
 const TORSO = /(Hips|Spine|Spine1|Spine2|LeftUpLeg|RightUpLeg|LeftLeg|RightLeg)$/;
@@ -80,6 +80,17 @@ function bodyRing(body: BodySample, height: number, segments: number) {
   }
   return { cx, cz, radius: smooth, found: count > 0 };
 }
+
+/**
+ * The solver's cost grows with the number of dress vertices, so the lower settings simulate a
+ * coarser dress and draw it subdivided (see SmoothSurface): `segments` around the waist, `smooth`
+ * levels of subdivision for drawing.
+ */
+const QUALITY: Record<string, { segments: number; smooth: number }> = {
+  low: { segments: 32, smooth: 2 },
+  medium: { segments: 40, smooth: 1 },
+  high: { segments: 56, smooth: 1 },
+};
 
 interface DressShape { segments: number; hem: number; flare: number; ease: number }
 
@@ -262,10 +273,14 @@ export async function run() {
     animation: query.get('animation') ?? 'idle',
     speed: 1,
     turn: 0,
-    segments: Number(query.get('n') ?? 56),
+    quality: query.get('quality') ?? 'high',
+    segments: Number(query.get('n') ?? QUALITY[query.get('quality') ?? 'high']?.segments ?? 56),
+    smooth: Number(query.get('smooth') ?? QUALITY[query.get('quality') ?? 'high']?.smooth ?? 1),
     hem: 0.55,
     flare: 0.35,
     margin: 0.006,
+    handGap: Number(query.get('gap') ?? 0),
+    blend: query.get('blend') !== '0',
     rate: Number(query.get('rate') ?? 180),
     substepsPerFrame: Math.round(Number(query.get('rate') ?? 180) / 60),
     windX: 0,
@@ -374,7 +389,7 @@ export async function run() {
   const clearHands = () => {
     if (query.get('clear') === '0') return;
     actor.updateMatrixWorld(true);
-    const wanted = 2 * settings.margin + 0.012;
+    const wanted = 2 * settings.margin + 0.012 + settings.handGap;
     for (const leg of clearance) {
       if (!leg.thigh || !leg.knee || !leg.arm || !leg.hand) continue;
       leg.thigh.getWorldPosition(thighStart);
@@ -428,6 +443,79 @@ export async function run() {
   const materialSettings = { density: 0.3, stretchStiffness: 6, areaStiffness: 12, bendStiffness: 1.5e-3, friction: 0.3 };
   const dressMaterial = new THREE.MeshStandardMaterial({ color: 0xc8423c, roughness: 0.75, side: THREE.DoubleSide });
   let cloth: DrapeCloth | null = null;
+  // What is drawn; the simulated mesh itself is hidden.
+  let surface: SmoothSurface | null = null;
+
+  /*
+   * Playback. A step that takes 20 ms does not fit the display's 16.7 ms, so finished steps reach
+   * the screen unevenly, some after one display frame and some after two, which looks like
+   * stutter on fast motion. So finished steps are queued, each stamped with its simulated time,
+   * and every display frame draws the blend of the two steps around a playback clock. The clock
+   * runs at the pace the steps arrive at (real time, or slower when the solver is) and stays
+   * about a step and a half behind the newest one, which costs some 25 ms of delay.
+   */
+  interface Shot { time: number; cloth: Float32Array; pose: ReturnType<typeof pose>; heading: number }
+  const playback = { shots: [] as Shot[], simulated: 0, shown: 0, pace: 1, interval: 1000 / 60, ahead: 1.5, arrived: 0, drawn: 0, blend: new Float32Array(0) };
+  const BEHIND = 1.5; // steps
+  const restartPlayback = () => {
+    playback.shots.length = 0;
+    playback.simulated = playback.shown = playback.arrived = playback.drawn = 0;
+    playback.pace = 1;
+    playback.interval = 1000 / 60;
+    playback.ahead = BEHIND;
+  };
+  /** A step finished: queue what it produced. */
+  const record = (snapshot: ReturnType<typeof pose>, heading: number, seconds: number) => {
+    const now = performance.now();
+    if (playback.arrived) {
+      // Averaged over the time between steps, not over their rates: a late step counts for as long as it took.
+      playback.interval += 0.1 * (Math.min(now - playback.arrived, 100) - playback.interval);
+      playback.pace = Math.min(1, (seconds * 1000) / Math.max(playback.interval, 1));
+    }
+    playback.arrived = now;
+    playback.simulated += seconds;
+    const positions = cloth!.mesh.geometry.getAttribute('position').array as Float32Array;
+    const reused = playback.shots.length >= 4 ? playback.shots.shift()!.cloth : null;
+    const copy = reused && reused.length === positions.length ? reused : new Float32Array(positions.length);
+    copy.set(positions);
+    playback.shots.push({ time: playback.simulated, cloth: copy, pose: snapshot, heading });
+  };
+  /** Draw the dress and the body as they were at the playback clock. */
+  const present = (now: number) => {
+    const { shots } = playback;
+    const newest = shots[shots.length - 1];
+    if (!newest || !surface) return;
+    const elapsed = playback.drawn ? Math.min(0.05, (now - playback.drawn) / 1000) : 0;
+    playback.drawn = now;
+    const step = settings.substepsPerFrame * drape.params.dt;
+    if (!settings.blend || settings.paused || shots.length < 2) {
+      playback.shown = newest.time;
+    } else {
+      // Slightly faster or slower than the steps arrive, to keep the wanted distance to the newest.
+      playback.ahead += 0.05 * ((newest.time - playback.shown) / step - playback.ahead);
+      const pace = playback.pace * (1 + 0.2 * (playback.ahead - BEHIND));
+      playback.shown = Math.min(newest.time, Math.max(shots[0].time, playback.shown + elapsed * Math.max(0, pace)));
+    }
+    let later = shots.length - 1;
+    while (later > 1 && shots[later - 1].time >= playback.shown) later--;
+    const a = shots[Math.max(0, later - 1)], b = shots[later];
+    const t = b.time > a.time ? Math.min(1, Math.max(0, (playback.shown - a.time) / (b.time - a.time))) : 1;
+    if (t >= 1 || a.cloth.length !== b.cloth.length) {
+      surface.update(b.cloth);
+      show(b.pose);
+      shown.rotation.y = b.heading;
+      return;
+    }
+    if (playback.blend.length !== b.cloth.length) playback.blend = new Float32Array(b.cloth.length);
+    const blend = playback.blend;
+    for (let i = 0; i < blend.length; i++) blend[i] = a.cloth[i] + t * (b.cloth[i] - a.cloth[i]);
+    surface.update(blend);
+    for (let i = 0; i < shownBones.length; i++) {
+      shownBones[i].position.lerpVectors(a.pose[i].p, b.pose[i].p, t);
+      shownBones[i].quaternion.slerpQuaternions(a.pose[i].q, b.pose[i].q, t);
+    }
+    shown.rotation.y = a.heading + t * (b.heading - a.heading);
+  };
   let attachment: Attachment | null = null;
   let building = false;
   let stepping = false;
@@ -441,6 +529,8 @@ export async function run() {
       scene.remove(cloth.mesh);
       cloth.mesh.geometry.dispose();
       cloth = null;
+      surface?.dispose();
+      surface = null;
     }
     // The dress is cut with the arms out to the sides and the arms then come down onto it. Cut in
     // the standing pose, the skirt would be built around the hands hanging at the hips, and a hand
@@ -463,6 +553,10 @@ export async function run() {
     try {
       cloth = await drape.addCloth(mesh, { pin: pinned, material: materialSettings });
       attachment = new Attachment(pinned, geometry.getAttribute('position').array, body);
+      surface = new SmoothSurface(mesh, settings.smooth);
+      mesh.visible = false;
+      scene.add(surface.mesh);
+      restartPlayback();
     } catch (error) {
       stats.textContent = String(error);
     }
@@ -484,10 +578,18 @@ export async function run() {
   const fitMargin = () => marginControl.setValue(Math.min(0.03, Math.max(0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3))));
   fitMargin();
   const dressFolder = gui.addFolder('dress');
-  dressFolder.add(settings, 'segments', [32, 40, 56, 72, 96]).name('resolution').onChange(() => {
+  const segmentsControl = dressFolder.add(settings, 'segments', [32, 40, 56, 72, 96]).name('resolution').onChange(() => {
     fitMargin();
     fitHands();
     rebuild();
+  });
+  const smoothControl = dressFolder.add(settings, 'smooth', [0, 1, 2]).name('smoothing levels').onChange(rebuild);
+  // The preset on top: it only sets the two controls above.
+  dressFolder.add(settings, 'quality', Object.keys(QUALITY)).onChange((name: string) => {
+    settings.smooth = QUALITY[name].smooth;
+    smoothControl.updateDisplay();
+    if (settings.segments === QUALITY[name].segments) rebuild();
+    else segmentsControl.setValue(QUALITY[name].segments);
   });
   dressFolder.add(settings, 'hem', 0.25, 0.95, 0.05).name('hem height (m)').onFinishChange(rebuild);
   dressFolder.add(settings, 'flare', 0, 0.8, 0.05).onFinishChange(rebuild);
@@ -510,6 +612,7 @@ export async function run() {
     substepControl.setValue(Math.round(rate / 60));
   });
   solverFolder.add(drape.params, 'iterations', 1, 30, 1);
+  solverFolder.add(settings, 'blend').name('smooth playback');
   solverFolder.add(drape.params, 'damping', 0, 5, 0.1);
   solverFolder.add(drape.params, 'velocitySmoothing', 0, 0.3, 0.005).name('velocity smoothing');
   solverFolder.add(drape.params, 'selfContact').name('cloth-cloth contact');
@@ -539,8 +642,7 @@ export async function run() {
     const started = performance.now();
     return drape.step(frame).then(() => {
       fps.stepped++;
-      show(snapshot);
-      shown.rotation.y = heading;
+      record(snapshot, heading, frame);
     }).finally(() => {
       stepping = false;
       // A step that took longer than a display frame goes straight on to the next: waiting for the
@@ -566,11 +668,12 @@ export async function run() {
   renderer.setAnimationLoop(() => {
     countFps();
     if (ready()) advance();
+    present(performance.now());
     if (cloth) {
       smoothed += (drape.lastStepMs - smoothed) * 0.1;
       stats.textContent =
         `backend   ${drape.backend} ${drape.backend === 'webgpu' ? drape.precision : ''}\n` +
-        `dress     ${cloth.vertexCount} vertices\n` +
+        `dress     ${cloth.vertexCount} vertices simulated${surface ? `, ${surface.mesh.geometry.getAttribute('position').count} drawn` : ''}\n` +
         `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
         `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time\n` +
@@ -608,5 +711,5 @@ export async function run() {
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { drape, scene, getCloth: () => cloth, settings, advance, playAnimation, bench });
+  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, playback, settings, advance, playAnimation, bench });
 }

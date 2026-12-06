@@ -3,11 +3,12 @@
  *  1. a skinned mesh is followed as its bones move
  *  2. a mirrored mesh (negative scale) still has its outside outside
  *  3. `margin` moves the contact surface out by that distance
+ *  4. SmoothSurface: the finer mesh drawn in place of a cloth
  */
 import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { queryBody, type BodyFrame, type BodyMesh } from '../src/body';
-import { Drape } from '../src/index';
+import { Drape, SmoothSurface } from '../src/index';
 import { parseWeights } from '../src/weights';
 
 const file = readFileSync(new URL('../public/nedo-weights.bin', import.meta.url));
@@ -99,6 +100,35 @@ async function world() {
   const padded = gapAt(0.21);
   check('margin moves the contact surface out', Math.abs(padded - 0.004) < 5e-4,
     `with a 6 mm margin, 10 mm outside reads ${(padded * 1000).toFixed(2)} mm`);
+}
+
+// 4. Drawing a cloth finer than it is simulated.
+{
+  // A tilted flat sheet stays flat and keeps its outline; a sphere stays a sphere, slightly smaller.
+  const sheet = new THREE.Mesh(new THREE.PlaneGeometry(1, 0.6, 5, 3));
+  sheet.rotation.set(0.4, 0.2, 0.1);
+  sheet.position.set(0.3, 1, -0.2);
+  const surface = new SmoothSurface(sheet, 2);
+  const fine = surface.mesh.geometry.getAttribute('position');
+  let offPlane = 0, outside = 0;
+  for (let i = 0; i < fine.count; i++) {
+    offPlane = Math.max(offPlane, Math.abs(fine.getZ(i)));
+    outside = Math.max(outside, Math.abs(fine.getX(i)) - 0.5, Math.abs(fine.getY(i)) - 0.3);
+  }
+  const triangles = surface.mesh.geometry.getIndex()!.count / 3;
+  const placed = surface.mesh.matrix.elements.every((value, k) => Math.abs(value - sheet.matrixWorld.elements[k]) < 1e-12);
+  const ball = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 3));
+  const round = new SmoothSurface(ball, 1).mesh.geometry.getAttribute('position');
+  let nearest = Infinity, farthest = 0;
+  for (let i = 0; i < round.count; i++) {
+    const radius = Math.hypot(round.getX(i), round.getY(i), round.getZ(i));
+    nearest = Math.min(nearest, radius);
+    farthest = Math.max(farthest, radius);
+  }
+  check('smooth surface follows the cloth', offPlane < 1e-6 && outside < 1e-6 && triangles === 30 * 16 && fine.count === 273 && placed
+    && nearest > 0.19 && farthest <= 0.2 + 1e-6,
+    `flat sheet: ${fine.count} vertices and ${triangles} triangles from 24 and 30, ${offPlane.toExponential(1)} m off its plane; ` +
+    `sphere of radius 200 mm: ${(nearest * 1000).toFixed(2)} to ${(farthest * 1000).toFixed(2)} mm`);
 }
 
 process.exit(failures ? 1 : 0);
