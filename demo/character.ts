@@ -92,6 +92,45 @@ const QUALITY: Record<string, { segments: number; smooth: number }> = {
   high: { segments: 56, smooth: 1 },
 };
 
+/**
+ * Make a clip end where it starts. The run's last key has the right forearm 5 degrees (the left
+ * 1.5) off its first key, so every 0.7 s, when the clip starts over, the hands jump some
+ * centimetres in one frame. The difference is spread over the clip's last keys: each gets a
+ * growing share of the turn (or the shift) that takes the last key onto the first. Tracks that
+ * already close, or end far from where they start (not a loop), are left alone.
+ */
+function closeLoop(clip: THREE.AnimationClip, keys = 6) {
+  const first = new THREE.Quaternion(), last = new THREE.Quaternion(), fix = new THREE.Quaternion();
+  const part = new THREE.Quaternion(), none = new THREE.Quaternion(), key = new THREE.Quaternion();
+  for (const track of clip.tracks) {
+    const count = track.times.length, size = track.getValueSize(), values = track.values;
+    const spread = Math.min(keys, count - 1);
+    if (spread < 1) continue;
+    const share = (k: number) => {
+      const t = (k - (count - 1 - spread)) / spread; // 0 on the last untouched key, 1 on the last key
+      return t * t * (3 - 2 * t);
+    };
+    if (track instanceof THREE.QuaternionKeyframeTrack) {
+      first.fromArray(values, 0);
+      last.fromArray(values, 4 * (count - 1));
+      const gap = first.angleTo(last);
+      if (gap < 1e-4 || gap > 0.5) continue;
+      fix.copy(first).multiply(last.invert());
+      for (let k = count - spread; k < count; k++) {
+        part.slerpQuaternions(none, fix, share(k));
+        key.fromArray(values, 4 * k).premultiply(part).normalize().toArray(values, 4 * k);
+      }
+    } else if (track instanceof THREE.VectorKeyframeTrack) {
+      const gap = Array.from({ length: size }, (_, c) => values[c] - values[size * (count - 1) + c]);
+      const length = Math.hypot(...gap), extent = Math.hypot(...values.slice(0, size)) + 1e-9;
+      if (length < 1e-6 * extent || length > 0.2 * extent) continue;
+      for (let k = count - spread; k < count; k++) {
+        for (let c = 0; c < size; c++) values[size * k + c] += share(k) * gap[c];
+      }
+    }
+  }
+}
+
 interface DressShape { segments: number; hem: number; flare: number; ease: number }
 
 /** A tube around the body from the neckline to the hem; rows above the waist are the bodice. */
@@ -268,6 +307,7 @@ export async function run() {
 
   const mixer = new THREE.AnimationMixer(actor);
   const clips = gltf.animations.filter((clip) => clip.duration > 0.5); // the rest are single poses
+  clips.forEach(closeLoop);
   const actions = Object.fromEntries(clips.map((clip) => [clip.name, mixer.clipAction(clip)]));
   const settings = {
     animation: query.get('animation') ?? 'idle',
@@ -452,26 +492,28 @@ export async function run() {
    * stutter on fast motion. So finished steps are queued, each stamped with its simulated time,
    * and every display frame draws the blend of the two steps around a playback clock. The clock
    * runs at the pace the steps arrive at (real time, or slower when the solver is) and stays
-   * about a step and a half behind the newest one, which costs some 25 ms of delay.
+   * about two steps behind the newest one, which costs some 35 ms of delay.
    */
   interface Shot { time: number; cloth: Float32Array; pose: ReturnType<typeof pose>; heading: number }
-  const playback = { shots: [] as Shot[], simulated: 0, shown: 0, pace: 1, interval: 1000 / 60, ahead: 1.5, arrived: 0, drawn: 0, blend: new Float32Array(0) };
-  const BEHIND = 1.5; // steps
+  const BEHIND = 2; // steps
+  const playback = { shots: [] as Shot[], simulated: 0, shown: 0, pace: 1, arrivals: [] as number[], ahead: BEHIND, arrived: 0, drawn: 0, blend: new Float32Array(0) };
   const restartPlayback = () => {
     playback.shots.length = 0;
     playback.simulated = playback.shown = playback.arrived = playback.drawn = 0;
     playback.pace = 1;
-    playback.interval = 1000 / 60;
+    playback.arrivals.length = 0;
     playback.ahead = BEHIND;
   };
   /** A step finished: queue what it produced. */
   const record = (snapshot: ReturnType<typeof pose>, heading: number, seconds: number) => {
     const now = performance.now();
-    if (playback.arrived) {
-      // Averaged over the time between steps, not over their rates: a late step counts for as long as it took.
-      playback.interval += 0.1 * (Math.min(now - playback.arrived, 100) - playback.interval);
-      playback.pace = Math.min(1, (seconds * 1000) / Math.max(playback.interval, 1));
-    }
+    // The pace steps arrive at, over the last second and a half: steady enough that the playback
+    // clock does not speed up and slow down with every late step.
+    const { arrivals } = playback;
+    if (arrivals.length && now - arrivals[arrivals.length - 1] > 250) arrivals.length = 0; // paused in between
+    arrivals.push(now);
+    while (now - arrivals[0] > 1500) arrivals.shift();
+    if (arrivals.length > 10) playback.pace = Math.min(1, ((arrivals.length - 1) * seconds * 1000) / (now - arrivals[0]));
     playback.arrived = now;
     playback.simulated += seconds;
     const positions = cloth!.mesh.geometry.getAttribute('position').array as Float32Array;
@@ -639,17 +681,38 @@ export async function run() {
     const snapshot = pose(), heading = actor.rotation.y;
     drape.params.wind = [settings.windX, 0, settings.windZ];
     stepping = true;
-    const started = performance.now();
     return drape.step(frame).then(() => {
       fps.stepped++;
       record(snapshot, heading, frame);
+      schedule.simulated += frame;
     }).finally(() => {
       stepping = false;
-      // A step that took longer than a display frame goes straight on to the next: waiting for the
-      // next frame would round a 20 ms step up to two frames, 30 cloth updates a second instead of
-      // 50. A faster step waits for the frame, which keeps the dress at real time.
-      if (ready() && performance.now() - started >= 1000 / 60) advance();
+      // Behind the clock: straight on to the next step. Waiting for the next display frame would
+      // round a 20 ms step up to two frames, and would never make up for a late step. Only while
+      // frames are being drawn, though: a tab in the background or a hidden pane draws few or
+      // none, and stepping on at full speed there would take the GPU from whatever is in front.
+      if (ready() && !document.hidden && performance.now() - schedule.frame < 100 && due()) advance();
     });
+  };
+  /*
+   * When to step. The simulation is held to the wall clock: a step starts when the simulated time
+   * is behind the time passed, so a step that came late is made up for by the next ones starting
+   * at once, and the dress runs at real time whenever the solver can on average. (Starting one
+   * step per display frame, any step a little over 16.7 ms cost a whole frame: 42 to 56 cloth
+   * updates a second, changing all the time, where 60 were possible.) A solver that cannot keep
+   * up is not asked to: more than three steps behind, the clock is set back.
+   */
+  const schedule = { origin: 0, simulated: 0, last: 0, frame: 0 };
+  const due = () => {
+    const now = performance.now(), frame = settings.substepsPerFrame * drape.params.dt;
+    if (now - schedule.last > 250) { // just started, or paused for a while
+      schedule.origin = now;
+      schedule.simulated = 0;
+    }
+    schedule.last = now;
+    const behind = (now - schedule.origin) / 1000 - schedule.simulated;
+    if (behind > 3 * frame) schedule.origin = now - (schedule.simulated + 3 * frame) * 1000;
+    return behind > -0.5 * frame;
   };
   const ready = () => !!cloth && !!attachment && !settings.paused && !building && !stepping;
 
@@ -665,10 +728,13 @@ export async function run() {
     fps.since = performance.now();
   };
   let smoothed = 0;
-  renderer.setAnimationLoop(() => {
+  renderer.setAnimationLoop((time: number) => {
     countFps();
-    if (ready()) advance();
-    present(performance.now());
+    schedule.frame = performance.now();
+    if (ready() && due()) advance();
+    // The frame's own time, not the time this callback happens to run: display frames are evenly
+    // spaced, callbacks are not, and the playback clock should move by the same amount every frame.
+    present(time);
     if (cloth) {
       smoothed += (drape.lastStepMs - smoothed) * 0.1;
       stats.textContent =
@@ -711,5 +777,5 @@ export async function run() {
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, playback, settings, advance, playAnimation, bench });
+  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, playback, settings, actions, advance, playAnimation, bench });
 }

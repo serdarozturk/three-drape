@@ -304,10 +304,18 @@ The picture is drawn between finished steps (`smooth playback` in the solver fol
 in the URL to switch it off). A step of 20 ms does not fit the display's 16.7 ms, so without it
 finished steps reach the screen unevenly: at 56 segments, 50 of 300 display frames repeated the
 frame before them, at irregular moments, which shows as stutter in the run. With it none did, at
-the cost of about a step and a half of delay; the motion still plays at the solver's pace (about
-0.8 of real time there). The time a step takes turned out not to depend on the animation or on the
+the cost of about two steps of delay; the motion still plays at the solver's pace (about 0.8 of
+real time there). Steps are started against the wall clock, not one per display frame: at 40
+segments a step takes 13 to 15 ms, but any step a little over 16.7 ms used to cost a whole frame,
+which gave 42 to 56 cloth updates a second, changing all the time. A late step is now made up for
+by the next ones starting at once: 60 updates a second and 1.00 of real time there. The time a step takes turned out not to depend on the animation or on the
 hands: 21.3 ms running against 20.7 ms standing, the same with the hands held 15 cm further out
 (`&gap=0.15`) and 20.0 ms with the body's contact switched off.
+
+The run clip did not end where it starts: its last key had the right forearm 5.1 degrees (the
+left 1.5) off its first, so the hands jumped a few centimetres every 0.7 s when the clip started
+over. `closeLoop` in `demo/character.ts` spreads that difference over each clip's last six keys;
+all five clips now close to within 0.04 degrees.
 
 `quality` sets the two controls below it: `low` simulates 32 segments around the waist and draws
 them subdivided twice, `medium` 40 and `high` 56, both subdivided once (`?quality=medium` in the
