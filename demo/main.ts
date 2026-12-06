@@ -239,31 +239,43 @@ async function main() {
     fps.drawn = fps.stepped = 0;
     fps.since = performance.now();
   };
+  const ready = () => !!cloth && !settings.paused && !building && !stepping;
+  /**
+   * One display frame of simulation. A step can take longer than a display frame: the sphere only
+   * advances when a step starts, and the drawn ball moves when that step's cloth arrives, so the
+   * two always match.
+   */
+  const advance = () => {
+    const frame = settings.substepsPerFrame * drape.params.dt;
+    if (settings.moveSphere) {
+      time += frame;
+      sphere.center.x = 0.3 * Math.sin(time * 1.5);
+    }
+    // The mesh collider is read from `shell` when the step starts; `shape` follows when it is done.
+    shell.position.x = sphere.center.x;
+    shell.rotation.y = 0.8 * time;
+    const simulated = sphere.center.clone();
+    const turned = shell.rotation.y;
+    drape.params.wind = [settings.windX, 0, settings.windZ];
+    stepping = true;
+    const started = performance.now();
+    drape.step(frame).then(() => {
+      fps.stepped++;
+      ball.position.copy(simulated);
+      shape.position.x = simulated.x;
+      shape.rotation.y = turned;
+    }).finally(() => {
+      stepping = false;
+      // A step that took longer than a display frame goes straight on to the next: waiting for the
+      // next frame would round a 20 ms step up to two frames, 30 cloth updates a second instead of
+      // 50. A faster step waits for the frame, which keeps the cloth at real time.
+      if (ready() && performance.now() - started >= 1000 / 60) advance();
+    });
+  };
   renderer.setAnimationLoop(() => {
     countFps();
-    // A step can take longer than a display frame. The sphere only advances when a step starts,
-    // and the drawn ball moves when that step's cloth arrives, so the two always match.
-    if (cloth && !settings.paused && !building && !stepping) {
-      const frame = settings.substepsPerFrame * drape.params.dt;
-      if (settings.moveSphere) {
-        time += frame;
-        sphere.center.x = 0.3 * Math.sin(time * 1.5);
-      }
-      // The mesh collider is read from `shell` when the step starts; `shape` follows when it is done.
-      shell.position.x = sphere.center.x;
-      shell.rotation.y = 0.8 * time;
-      const simulated = sphere.center.clone();
-      const turned = shell.rotation.y;
-      drape.params.wind = [settings.windX, 0, settings.windZ];
-      stepping = true;
-      drape.step(frame).then(() => {
-        fps.stepped++;
-        ball.position.copy(simulated);
-        shape.position.x = simulated.x;
-        shape.rotation.y = turned;
-      }).finally(() => {
-        stepping = false;
-      });
+    if (ready()) advance();
+    if (cloth) {
       smoothed += (drape.lastStepMs - smoothed) * 0.1;
       stats.textContent =
         `backend   ${drape.backend} ${drape.backend === 'webgpu' ? drape.precision : ''}\n` +
