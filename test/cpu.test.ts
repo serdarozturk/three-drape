@@ -17,9 +17,15 @@ import { ColliderKind, DEFAULT_MATERIAL, DEFAULT_PARAMS, type ColliderData } fro
 const here = new URL('.', import.meta.url);
 const file = readFileSync(new URL('../public/nedo-weights.bin', here));
 const weights = parseWeights(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength));
-let failures = 0;
+// The two long simulations can run as processes of their own (see test/run.ts): `tsx test/cpu.test.ts drape`
+// runs only the part named 'drape'; without arguments every part runs.
+const parts = process.argv.slice(2);
+const part = (name: 'quick' | 'drape' | 'carry') => parts.length === 0 || parts.includes(name);
+let failures = 0, lastCheck = performance.now();
 function check(name: string, ok: boolean, detail: string) {
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}: ${detail}`);
+  const seconds = ((performance.now() - lastCheck) / 1000).toFixed(1);
+  lastCheck = performance.now();
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} (${seconds} s): ${detail}`);
   if (!ok) failures++;
 }
 
@@ -41,7 +47,7 @@ function gridCloth(nx: number, nz: number, side: number, height: number) {
 }
 
 // 1. Network vs PyTorch.
-{
+if (part('quick')) {
   const ref = JSON.parse(readFileSync(new URL('fixtures/network_ref.json', here), 'utf8'));
   const { rest } = gridCloth(ref.nx, ref.nz, 1, 0);
   const model = buildModel(rest, Uint32Array.from(ref.faces), Uint8Array.from(ref.pinned));
@@ -58,7 +64,7 @@ function gridCloth(nx: number, nz: number, side: number, height: number) {
 }
 
 // 2. Gradient vs finite differences (friction off: its gradient is lagged by design).
-{
+if (part('quick')) {
   const { rest, faces } = gridCloth(5, 4, 0.3, 0.2);
   const model = buildModel(rest, faces);
   let seed = 3;
@@ -90,7 +96,7 @@ function gridCloth(nx: number, nz: number, side: number, height: number) {
 }
 
 // 3. Cloth dropped on a sphere.
-{
+if (part('drape')) {
   const { rest, faces } = gridCloth(13, 13, 0.5, 0.42);
   const model = buildModel(rest, faces);
   const solver = new CpuSolver(model, weights, rest);
@@ -138,7 +144,7 @@ function twoSheets(n: number, side: number, height: number, gap: number) {
 }
 
 // 4a. Detection against brute force on a crumpled sheet.
-{
+if (part('quick')) {
   const { rest, faces } = gridCloth(14, 14, 0.5, 0.3);
   const model = buildModel(rest, faces);
   let seed = 11;
@@ -195,7 +201,7 @@ function twoSheets(n: number, side: number, height: number, gap: number) {
 }
 
 // 4b. Contact gradient vs finite differences (friction off).
-{
+if (part('quick')) {
   const { model, rest } = twoSheets(5, 0.2, 0.3, 0.003);
   let seed = 5;
   const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32) - 0.5;
@@ -221,7 +227,7 @@ function twoSheets(n: number, side: number, height: number, gap: number) {
 // 4c. Two free sheets over a floor: the upper one lands on the lower one and comes to rest there.
 //     Without self-contact it falls through and both end up on the floor. (A fully pinned lower
 //     sheet is not used: with half the vertices pinned the pretrained optimizer becomes erratic.)
-{
+if (part('quick')) {
   const run = (selfContact: boolean) => {
     const { model, rest, count } = twoSheets(7, 0.2, 0.3, 0.02);
     const solver = new CpuSolver(model, weights, rest);
@@ -268,82 +274,84 @@ function sphereMesh(radius: number, centre: number[], rings: number, segments: n
 {
   let seed = 11;
   const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32) - 0.5;
-  // A lumpy sphere that moves and deforms between two poses.
-  const ball = sphereMesh(0.2, [0, 0.2, 0], 24, 32);
-  const from = Float32Array.from(ball.positions, (v) => v + 0.01 * random());
-  const to = Float32Array.from(from, (v, i) => v + (i % 3 === 0 ? 0.03 : 0) + 0.004 * random());
-  const body = buildBody(from, ball.faces);
-  refitBody(body, from, to);
-  const frame: BodyFrame = { body, from, to, start: 0.25, end: 0.5, travel: 0.01 };
-  const tree = new Float64Array(9), brute = new Float64Array(9);
-  let worst = 0, hits = 0, mismatched = 0;
-  for (let trial = 0; trial < 4000; trial++) {
-    const p = [0.6 * random(), 0.2 + 0.6 * random(), 0.6 * random()];
-    const a = queryBody(frame, p, 0.05, tree), b = queryBody(frame, p, 0.05, brute, false);
-    if (a !== b) mismatched++;
-    if (!a || !b) continue;
-    hits++;
-    // Where two triangles tie, the two searches may settle on either side; the closest point is the same.
-    for (let k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(tree[k] - brute[k]));
-  }
-  check('mesh collider tree query matches brute force', mismatched === 0 && hits > 300 && worst < 1e-9,
-    `${hits} of 4000 points within reach, ${mismatched} disagreements, max closest-point difference ${worst.toExponential(2)} ` +
-    `(${ball.faces.length / 3} triangles, ${body.nodeCount} nodes)`);
-
-  // Against the exact sphere: the closest point lies on the surface along the radius, the normal points out.
-  // The mesh is faceted: its flat triangles sag up to 0.25 mm below the sphere and tilt by up to 3 degrees.
   const still = sphereMesh(0.2, [0, 0.2, 0], 48, 64);
   const stillBody = buildBody(still.positions, still.faces);
-  const rest: BodyFrame = { body: stillBody, from: still.positions, to: still.positions, start: 0, end: 1, travel: 0 };
-  let normalError = 0, gapError = 0, inside = 0, found = 0;
-  for (let trial = 0; trial < 2000; trial++) {
-    const direction = [random(), random(), random()];
-    const length = Math.hypot(...direction);
-    const distance = 0.2 + 0.03 * random(); // up to 15 mm inside or outside
-    const p = direction.map((v, k) => (v / length) * distance + (k === 1 ? 0.2 : 0));
-    if (!queryBody(rest, p, 0.03, tree)) continue;
-    found++;
-    if (distance < 0.2) inside++;
-    const gap = (p[0] - tree[0]) * tree[3] + (p[1] - tree[1]) * tree[4] + (p[2] - tree[2]) * tree[5];
-    gapError = Math.max(gapError, Math.abs(gap - (distance - 0.2)));
-    normalError = Math.max(normalError, 1 - (tree[3] * direction[0] + tree[4] * direction[1] + tree[5] * direction[2]) / length);
-  }
-  check('mesh collider finds side and distance', found === 2000 && inside > 500 && gapError < 5e-4 && normalError < 0.01,
-    `${found} of 2000 points found (${inside} inside the mesh), signed distance within ${(gapError * 1000).toFixed(3)} mm ` +
-    `of the exact sphere, normal within ${(Math.acos(1 - normalError) * 180 / Math.PI).toFixed(2)} degrees`);
-
-  // Gradient with a mesh collider in reach (friction off, as in 2).
-  {
-    const { rest: sheet, faces } = gridCloth(5, 4, 0.3, 0.41);
-    const model = buildModel(sheet, faces);
-    const x = Float64Array.from(sheet, (v) => v + 0.02 * random());
-    const current = Float64Array.from(sheet, (v) => v + 0.02 * random());
-    const inertial = Float64Array.from(sheet, (v) => v + 0.02 * random());
-    const params = { ...DEFAULT_PARAMS, contactRadius: 0.05 };
-    const contacts = bodyContacts(rest, current, params.contactRadius);
-    const input = {
-      model, params, material: { ...DEFAULT_MATERIAL, friction: 0 }, colliders: [], x, inertial, current, body: contacts,
-    };
-    const gradient = new Float64Array(x.length);
-    const withBody = evaluateEnergy(input, gradient);
-    const without = evaluateEnergy({ ...input, body: undefined });
-    let error = 0, largest = 0;
-    for (let i = 0; i < x.length; i++) {
-      const h = 1e-6, keep = x[i];
-      x[i] = keep + h; const plus = evaluateEnergy(input);
-      x[i] = keep - h; const minus = evaluateEnergy(input);
-      x[i] = keep;
-      error = Math.max(error, Math.abs((plus - minus) / (2 * h) - gradient[i]));
-      largest = Math.max(largest, Math.abs(gradient[i]));
+  if (part('quick')) {
+    // A lumpy sphere that moves and deforms between two poses.
+    const ball = sphereMesh(0.2, [0, 0.2, 0], 24, 32);
+    const from = Float32Array.from(ball.positions, (v) => v + 0.01 * random());
+    const to = Float32Array.from(from, (v, i) => v + (i % 3 === 0 ? 0.03 : 0) + 0.004 * random());
+    const body = buildBody(from, ball.faces);
+    refitBody(body, from, to);
+    const frame: BodyFrame = { body, from, to, start: 0.25, end: 0.5, travel: 0.01 };
+    const tree = new Float64Array(9), brute = new Float64Array(9);
+    let worst = 0, hits = 0, mismatched = 0;
+    for (let trial = 0; trial < 4000; trial++) {
+      const p = [0.6 * random(), 0.2 + 0.6 * random(), 0.6 * random()];
+      const a = queryBody(frame, p, 0.05, tree), b = queryBody(frame, p, 0.05, brute, false);
+      if (a !== b) mismatched++;
+      if (!a || !b) continue;
+      hits++;
+      // Where two triangles tie, the two searches may settle on either side; the closest point is the same.
+      for (let k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(tree[k] - brute[k]));
     }
-    const touching = contacts.hit.reduce((sum, hit) => sum + hit, 0);
-    check('mesh collider gradient matches finite differences', error / largest < 1e-5 && withBody > without && touching > 5,
-      `max error ${error.toExponential(2)} against gradient magnitude ${largest.toExponential(2)}, ` +
-      `${touching} of ${model.vertexCount} vertices near the mesh, contact energy ${(withBody - without).toExponential(2)}`);
+    check('mesh collider tree query matches brute force', mismatched === 0 && hits > 300 && worst < 1e-9,
+      `${hits} of 4000 points within reach, ${mismatched} disagreements, max closest-point difference ${worst.toExponential(2)} ` +
+      `(${ball.faces.length / 3} triangles, ${body.nodeCount} nodes)`);
+
+    // Against the exact sphere: the closest point lies on the surface along the radius, the normal points out.
+    // The mesh is faceted: its flat triangles sag up to 0.25 mm below the sphere and tilt by up to 3 degrees.
+    const rest: BodyFrame = { body: stillBody, from: still.positions, to: still.positions, start: 0, end: 1, travel: 0 };
+    let normalError = 0, gapError = 0, inside = 0, found = 0;
+    for (let trial = 0; trial < 2000; trial++) {
+      const direction = [random(), random(), random()];
+      const length = Math.hypot(...direction);
+      const distance = 0.2 + 0.03 * random(); // up to 15 mm inside or outside
+      const p = direction.map((v, k) => (v / length) * distance + (k === 1 ? 0.2 : 0));
+      if (!queryBody(rest, p, 0.03, tree)) continue;
+      found++;
+      if (distance < 0.2) inside++;
+      const gap = (p[0] - tree[0]) * tree[3] + (p[1] - tree[1]) * tree[4] + (p[2] - tree[2]) * tree[5];
+      gapError = Math.max(gapError, Math.abs(gap - (distance - 0.2)));
+      normalError = Math.max(normalError, 1 - (tree[3] * direction[0] + tree[4] * direction[1] + tree[5] * direction[2]) / length);
+    }
+    check('mesh collider finds side and distance', found === 2000 && inside > 500 && gapError < 5e-4 && normalError < 0.01,
+      `${found} of 2000 points found (${inside} inside the mesh), signed distance within ${(gapError * 1000).toFixed(3)} mm ` +
+      `of the exact sphere, normal within ${(Math.acos(1 - normalError) * 180 / Math.PI).toFixed(2)} degrees`);
+
+    // Gradient with a mesh collider in reach (friction off, as in 2).
+    {
+      const { rest: sheet, faces } = gridCloth(5, 4, 0.3, 0.41);
+      const model = buildModel(sheet, faces);
+      const x = Float64Array.from(sheet, (v) => v + 0.02 * random());
+      const current = Float64Array.from(sheet, (v) => v + 0.02 * random());
+      const inertial = Float64Array.from(sheet, (v) => v + 0.02 * random());
+      const params = { ...DEFAULT_PARAMS, contactRadius: 0.05 };
+      const contacts = bodyContacts(rest, current, params.contactRadius);
+      const input = {
+        model, params, material: { ...DEFAULT_MATERIAL, friction: 0 }, colliders: [], x, inertial, current, body: contacts,
+      };
+      const gradient = new Float64Array(x.length);
+      const withBody = evaluateEnergy(input, gradient);
+      const without = evaluateEnergy({ ...input, body: undefined });
+      let error = 0, largest = 0;
+      for (let i = 0; i < x.length; i++) {
+        const h = 1e-6, keep = x[i];
+        x[i] = keep + h; const plus = evaluateEnergy(input);
+        x[i] = keep - h; const minus = evaluateEnergy(input);
+        x[i] = keep;
+        error = Math.max(error, Math.abs((plus - minus) / (2 * h) - gradient[i]));
+        largest = Math.max(largest, Math.abs(gradient[i]));
+      }
+      const touching = contacts.hit.reduce((sum, hit) => sum + hit, 0);
+      check('mesh collider gradient matches finite differences', error / largest < 1e-5 && withBody > without && touching > 5,
+        `max error ${error.toExponential(2)} against gradient magnitude ${largest.toExponential(2)}, ` +
+        `${touching} of ${model.vertexCount} vertices near the mesh, contact energy ${(withBody - without).toExponential(2)}`);
+    }
   }
 
   // The drape of test 3 with the sphere given as a mesh that also slides sideways for a while.
-  {
+  if (part('carry')) {
     const { rest: sheet, faces } = gridCloth(13, 13, 0.5, 0.42);
     const model = buildModel(sheet, faces);
     const solver = new CpuSolver(model, weights, sheet);

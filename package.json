@@ -10,7 +10,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx test/mesh.test.ts && tsx test/cpu.test.ts"
+    "test": "tsx test/run.ts"
   },
   "peerDependencies": {
     "three": ">=0.160.0"

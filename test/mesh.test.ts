@@ -12,9 +12,11 @@ import { parseWeights } from '../src/weights';
 
 const file = readFileSync(new URL('../public/nedo-weights.bin', import.meta.url));
 const weights = parseWeights(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength));
-let failures = 0;
+let failures = 0, lastCheck = performance.now();
 function check(name: string, ok: boolean, detail: string) {
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}: ${detail}`);
+  const seconds = ((performance.now() - lastCheck) / 1000).toFixed(1);
+  lastCheck = performance.now();
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} (${seconds} s): ${detail}`);
   if (!ok) failures++;
 }
 type Internals = { body: BodyMesh; bodyFrom: Float32Array; bodyTo: Float32Array };

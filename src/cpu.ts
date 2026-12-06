@@ -255,18 +255,39 @@ function erf(v: number): number {
 }
 const gelu = (v: number) => 0.5 * v * (1 + erf(v * Math.SQRT1_2));
 
-function linear(weight: Float32Array, bias: Float32Array, input: ArrayLike<number>, inOffset: number,
-                inSize: number, output: Float64Array | Float32Array, outOffset: number, outSize: number) {
+/**
+ * y = W x + b, the solver's hot loop: nearly all of a step's time is spent here.
+ */
+function linear(weight: Float64Array, bias: Float64Array, input: Float64Array, inOffset: number,
+                inSize: number, output: Float64Array, outOffset: number, outSize: number) {
+  const quads = inSize & ~3;
   for (let n = 0; n < outSize; n++) {
-    let acc = bias[n];
-    const row = n * inSize;
-    for (let k = 0; k < inSize; k++) acc += weight[row + k] * input[inOffset + k];
-    output[outOffset + n] = acc;
+    // Four running sums: one sum would make every addition wait for the one before it.
+    let a = 0, b = 0, c = 0, d = 0;
+    let w = n * inSize, i = inOffset;
+    for (const end = w + quads; w < end; w += 4, i += 4) {
+      a += weight[w] * input[i];
+      b += weight[w + 1] * input[i + 1];
+      c += weight[w + 2] * input[i + 2];
+      d += weight[w + 3] * input[i + 3];
+    }
+    for (let k = quads; k < inSize; k++) a += weight[w++] * input[i++];
+    output[outOffset + n] = bias[n] + ((a + b) + (c + d));
   }
 }
 
-function layerNorm(gamma: Float32Array, beta: Float32Array, input: ArrayLike<number>, inOffset: number,
-                   output: Float64Array | Float32Array, outOffset: number) {
+/** The weights as float64 arrays (see `linear`), converted once per checkpoint. */
+const widened = new WeakMap<OptimizerWeights, Map<string, Float64Array>>();
+function widen(weights: OptimizerWeights, name: string): Float64Array {
+  let tensors = widened.get(weights);
+  if (!tensors) widened.set(weights, tensors = new Map());
+  let tensor = tensors.get(name);
+  if (!tensor) tensors.set(name, tensor = Float64Array.from(weights.tensors[name].data));
+  return tensor;
+}
+
+function layerNorm(gamma: Float64Array, beta: Float64Array, input: Float64Array, inOffset: number,
+                   output: Float64Array, outOffset: number) {
   let mean = 0;
   for (let k = 0; k < W; k++) mean += input[inOffset + k];
   mean /= W;
@@ -279,7 +300,7 @@ function layerNorm(gamma: Float32Array, beta: Float32Array, input: ArrayLike<num
 /** LearnedOptimizer.forward for batch size 1. Mutates `history`; returns the per-vertex update. */
 export function networkUpdate(weights: OptimizerWeights, model: ClothModel, gradient: Float64Array,
                               history: History): Float64Array {
-  const t = (name: string) => weights.tensors[name].data;
+  const t = (name: string) => widen(weights, name);
   const n = model.vertexCount;
   const raw = new Float64Array(gradient);
   let peak = 0;
@@ -295,8 +316,8 @@ export function networkUpdate(weights: OptimizerWeights, model: ClothModel, grad
   meanSquare /= Math.max(model.freeCount * 3, 1);
   const rms = Math.max(peak * Math.sqrt(Math.max(meanSquare, TINY)), TINY);
 
-  const hidden = new Float32Array(n * W);
-  const normed = new Float32Array(n * W);
+  const hidden = new Float64Array(n * W);
+  const normed = new Float64Array(n * W);
   const features = new Float64Array(9);
   const stage = new Float64Array(W);
   for (let v = 0; v < n; v++) {
