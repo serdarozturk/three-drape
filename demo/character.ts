@@ -1,0 +1,612 @@
+/**
+ * /?character: a dress on an animated, skinned character.
+ *
+ * The character (three.js' Xbot) is a mesh collider; the dress is a tube fitted around its body.
+ * The bodice is pinned and skinned to the same bones as the body under it, the skirt hangs free.
+ */
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import GUI from 'three/addons/libs/lil-gui.module.min.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { ConvexHull } from 'three/addons/math/ConvexHull.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { Drape, type DrapeCloth } from '../src/index';
+
+/** Body parts the dress is fitted around; arms and hands are left out. */
+const TORSO = /(Hips|Spine|Spine1|Spine2|LeftUpLeg|RightUpLeg|LeftLeg|RightLeg)$/;
+/** Heights in the character's standing pose, in metres. */
+const NECKLINE = 1.36;
+const WAIST = 1.1;
+/** Seconds the arms take to come down onto a newly cut dress. */
+const ARMS_DOWN = 1;
+
+interface BodySample {
+  /** World position of every torso and leg vertex, and where its skin data lives. */
+  positions: Float32Array;
+  mesh: THREE.SkinnedMesh[];
+  vertex: Uint32Array;
+}
+
+function sampleBody(meshes: THREE.SkinnedMesh[]): BodySample {
+  const positions: number[] = [], owner: THREE.SkinnedMesh[] = [], vertex: number[] = [];
+  const point = new THREE.Vector3();
+  for (const mesh of meshes) {
+    const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+    for (let i = 0; i < skinIndex.count; i++) {
+      let best = 0;
+      for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+      if (!TORSO.test(mesh.skeleton.bones[skinIndex.getComponent(i, best)].name)) continue;
+      mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+      positions.push(point.x, point.y, point.z);
+      owner.push(mesh);
+      vertex.push(i);
+    }
+  }
+  return { positions: Float32Array.from(positions), mesh: owner, vertex: Uint32Array.from(vertex) };
+}
+
+/** Outline of the body at one height: a centre and the largest radius in each direction around it. */
+function bodyRing(body: BodySample, height: number, segments: number) {
+  const { positions } = body;
+  const band = 0.02;
+  let cx = 0, cz = 0, count = 0;
+  for (let i = 0; i < positions.length; i += 3) {
+    if (Math.abs(positions[i + 1] - height) > band) continue;
+    cx += positions[i]; cz += positions[i + 2]; count++;
+  }
+  cx /= Math.max(count, 1); cz /= Math.max(count, 1);
+  const radius = new Float32Array(segments).fill(-1);
+  for (let i = 0; i < positions.length; i += 3) {
+    if (Math.abs(positions[i + 1] - height) > band) continue;
+    const dx = positions[i] - cx, dz = positions[i + 2] - cz;
+    const bin = Math.floor(((Math.atan2(dz, dx) / (2 * Math.PI) + 1) % 1) * segments) % segments;
+    radius[bin] = Math.max(radius[bin], Math.hypot(dx, dz));
+  }
+  // Directions that look between the legs see nothing: bridge them from their neighbours.
+  for (let s = 0; s < segments; s++) {
+    if (radius[s] >= 0) continue;
+    let before = 1, after = 1;
+    while (before < segments && radius[(s - before + segments) % segments] < 0) before++;
+    while (after < segments && radius[(s + after) % segments] < 0) after++;
+    const a = radius[(s - before + segments) % segments], b = radius[(s + after) % segments];
+    radius[s] = -2 - (a * after + b * before) / (before + after); // marked, so it is not used as a neighbour
+  }
+  for (let s = 0; s < segments; s++) if (radius[s] < -1) radius[s] = -2 - radius[s];
+  // Round the outline off without ever going inside it.
+  let smooth = Float32Array.from(radius);
+  for (let pass = 0; pass < 6; pass++) {
+    smooth = smooth.map((_, s) => Math.max(radius[s],
+      0.25 * smooth[(s + segments - 1) % segments] + 0.5 * smooth[s] + 0.25 * smooth[(s + 1) % segments]));
+  }
+  return { cx, cz, radius: smooth, found: count > 0 };
+}
+
+interface DressShape { segments: number; hem: number; flare: number; ease: number }
+
+/** A tube around the body from the neckline to the hem; rows above the waist are the bodice. */
+function buildDress(body: BodySample, shape: DressShape) {
+  const { segments, hem, flare, ease } = shape;
+  const spacing = (2 * Math.PI * 0.16) / segments; // about square cells at the waist
+  const rows = Math.max(4, Math.round((NECKLINE - hem) / spacing));
+  const positions = new Float32Array((rows + 1) * segments * 3);
+  const pinned: number[] = [];
+  const waist = bodyRing(body, WAIST, segments);
+  for (let r = 0; r <= rows; r++) {
+    const height = NECKLINE + ((hem - NECKLINE) * r) / rows;
+    const ring = bodyRing(body, height, segments);
+    const bodice = height >= WAIST - 1e-6;
+    for (let s = 0; s < segments; s++) {
+      const angle = ((s + 0.5) / segments) * 2 * Math.PI;
+      let radius = ring.radius[s] + (bodice ? 0.008 : ease);
+      let cx = ring.cx, cz = ring.cz;
+      if (!bodice) {
+        // The skirt opens like a cone from the waist and never comes closer to the legs than `ease`.
+        const cone = waist.radius[s] + 0.008 + flare * (WAIST - height);
+        const ox = ring.cx + radius * Math.cos(angle) - waist.cx, oz = ring.cz + radius * Math.sin(angle) - waist.cz;
+        radius = Math.max(cone, Math.hypot(ox, oz));
+        cx = waist.cx; cz = waist.cz;
+      }
+      const at = r * segments + s;
+      positions.set([cx + radius * Math.cos(angle), height, cz + radius * Math.sin(angle)], 3 * at);
+      if (bodice) pinned.push(at);
+    }
+  }
+  const index: number[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let s = 0; s < segments; s++) {
+      const a = r * segments + s, b = r * segments + ((s + 1) % segments), c = a + segments, d = b + segments;
+      // Alternate the diagonal so the cloth has no preferred direction.
+      if ((r + s) % 2) index.push(a, c, b, b, c, d); else index.push(a, c, d, a, d, b);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setIndex(index);
+  geometry.computeVertexNormals();
+  return { geometry, pinned };
+}
+
+/** Pinned dress vertices ride on the body: each copies the skin weights of the body vertex nearest to it. */
+class Attachment {
+  private local: Float32Array;
+  private bones: THREE.Bone[][] = [];
+  private inverses: THREE.Matrix4[][] = [];
+  private weights: Float32Array;
+  private blend = new THREE.Matrix4();
+  private part = new THREE.Matrix4();
+  private point = new THREE.Vector3();
+
+  constructor(readonly indices: number[], positions: ArrayLike<number>, body: BodySample) {
+    this.local = new Float32Array(indices.length * 3);
+    this.weights = new Float32Array(indices.length * 4);
+    indices.forEach((vertex, n) => {
+      const x = positions[3 * vertex], y = positions[3 * vertex + 1], z = positions[3 * vertex + 2];
+      let best = 0, bestSq = Infinity;
+      for (let i = 0; i < body.vertex.length; i++) {
+        const d = (body.positions[3 * i] - x) ** 2 + (body.positions[3 * i + 1] - y) ** 2 + (body.positions[3 * i + 2] - z) ** 2;
+        if (d < bestSq) { bestSq = d; best = i; }
+      }
+      const mesh = body.mesh[best], v = body.vertex[best];
+      const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+      this.bones.push([0, 1, 2, 3].map((k) => mesh.skeleton.bones[skinIndex.getComponent(v, k)]));
+      this.inverses.push([0, 1, 2, 3].map((k) => mesh.skeleton.boneInverses[skinIndex.getComponent(v, k)]));
+      for (let k = 0; k < 4; k++) this.weights[4 * n + k] = skinWeight.getComponent(v, k);
+      // Undo the current pose, so the vertex can be posed again later.
+      this.point.set(x, y, z).applyMatrix4(this.matrix(n).invert()).toArray(this.local, 3 * n);
+    });
+  }
+
+  private matrix(n: number) {
+    const e = this.blend.elements.fill(0);
+    for (let k = 0; k < 4; k++) {
+      const weight = this.weights[4 * n + k];
+      if (weight === 0) continue;
+      const p = this.part.multiplyMatrices(this.bones[n][k].matrixWorld, this.inverses[n][k]).elements;
+      for (let i = 0; i < 16; i++) e[i] += weight * p[i];
+    }
+    return this.blend;
+  }
+
+  /** Move the pins to where the bones are now. */
+  apply(cloth: DrapeCloth) {
+    this.indices.forEach((vertex, n) => {
+      cloth.setPinPosition(vertex, this.point.fromArray(this.local, 3 * n).applyMatrix4(this.matrix(n)));
+    });
+  }
+}
+
+export async function run() {
+  const stats = document.getElementById('stats')!;
+  const query = new URLSearchParams(location.search);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.shadowMap.enabled = true;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x14161a);
+  const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 50);
+  camera.position.set(1.6, 1.35, 3.1);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 0.9, 0);
+  controls.update();
+  scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x30281f, 1.2));
+  const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+  sun.position.set(1.5, 3.5, 2);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -1.5, right: 1.5, top: 2.2, bottom: -0.5, near: 0.1, far: 8 });
+  scene.add(sun);
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(8, 8).rotateX(-Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.95 }));
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  stats.textContent = 'loading character ...';
+  let drape: Drape;
+  let gltf: Awaited<ReturnType<GLTFLoader['loadAsync']>>;
+  try {
+    [drape, gltf] = await Promise.all([
+      Drape.create({
+        weights: new URL('/nedo-weights.bin', location.href),
+        backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
+        // Air drag matters here: without it a kicked hem flies up over the character's back.
+        // Cloth-cloth contact starts off (it is in the solver folder): it limits how far a vertex
+        // may move in a substep, so a running knee gets ahead of the skirt and pokes through it.
+        // 180 substeps a second is the default: the network was trained at 300, which costs 5 substeps
+        // a display frame instead of 3 and looked the same here (see README, "Dress on a character").
+        params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: false },
+      }),
+      new GLTFLoader().loadAsync('/models/Xbot.glb'),
+    ]);
+  } catch (error) {
+    stats.textContent = String(error);
+    return;
+  }
+
+  // Two copies of the character. `actor` is animated and simulated against; `shown` is drawn and
+  // takes over a pose only when the cloth for that pose has arrived, so the two never disagree.
+  const shown = gltf.scene;
+  const actor = cloneSkinned(shown);
+  shown.traverse((object) => {
+    object.castShadow = object.receiveShadow = true;
+    object.frustumCulled = false;
+  });
+  scene.add(shown);
+  const skinned = (root: THREE.Object3D) => {
+    const meshes: THREE.SkinnedMesh[] = [];
+    root.traverse((object) => (object as THREE.SkinnedMesh).isSkinnedMesh && meshes.push(object as THREE.SkinnedMesh));
+    return meshes;
+  };
+  const bonesOf = (root: THREE.Object3D) => {
+    const bones: THREE.Object3D[] = [];
+    root.traverse((object) => (object as THREE.Bone).isBone && bones.push(object));
+    return bones;
+  };
+  const actorBones = bonesOf(actor), shownBones = bonesOf(shown);
+  const pose = () => actorBones.map((bone) => ({ p: bone.position.clone(), q: bone.quaternion.clone() }));
+  const show = (snapshot: ReturnType<typeof pose>) => snapshot.forEach(({ p, q }, i) => {
+    shownBones[i].position.copy(p);
+    shownBones[i].quaternion.copy(q);
+  });
+
+  // The pose the model was made in, arms out to the sides: the dress is cut in it (see rebuild).
+  const armsOut = pose();
+
+  const mixer = new THREE.AnimationMixer(actor);
+  const clips = gltf.animations.filter((clip) => clip.duration > 0.5); // the rest are single poses
+  const actions = Object.fromEntries(clips.map((clip) => [clip.name, mixer.clipAction(clip)]));
+  const settings = {
+    animation: query.get('animation') ?? 'idle',
+    speed: 1,
+    turn: 0,
+    segments: Number(query.get('n') ?? 56),
+    hem: 0.55,
+    flare: 0.35,
+    margin: 0.006,
+    rate: Number(query.get('rate') ?? 180),
+    substepsPerFrame: Math.round(Number(query.get('rate') ?? 180) / 60),
+    windX: 0,
+    windZ: 0,
+    paused: false,
+    reset: () => rebuild(),
+    sheet: () => { location.search = ''; },
+  };
+  let current = actions[settings.animation] ?? actions.idle;
+  current.play();
+  const playAnimation = (name: string, fade = 0.35) => {
+    const next = actions[name];
+    if (!next || next === current) return;
+    next.reset().play();
+    if (fade > 0) current.crossFadeTo(next, fade, false); else current.stop();
+    current = next;
+  };
+
+  // The dress collides with the whole body, hands included, so a hand resting on the hip presses
+  // the skirt in.
+  // Fingers are thinner than the dress's edges: its vertices slip between and around them and the
+  // skirt creeps over a hand resting on it. So the cloth does not meet the hands as drawn but a
+  // mitten: the convex hull of each hand in its bind pose, an unseen mesh that rides on the hand
+  // bone. (A hull on the skinned vertices themselves folds inside out when the fingers make a fist.)
+  const handHulls = query.get('hull') !== '0';
+  const handOf = (name: string) => (!handHulls || !/Hand/.test(name) ? 0 : /Left/.test(name) ? 1 : 2);
+  const hullPoints: THREE.Vector3[][] = [[], []];
+  const handBones: (THREE.Bone | undefined)[] = [undefined, undefined];
+  const colliders = skinned(actor).map((mesh) => {
+    const position = mesh.geometry.getAttribute('position');
+    const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+    const { bones, boneInverses } = mesh.skeleton;
+    // 0: not a hand, 1: left hand, 2: right hand, by the bone that moves the vertex most.
+    const hand = new Uint8Array(position.count);
+    const wrist = [bones.findIndex((bone) => /LeftHand$/.test(bone.name)), bones.findIndex((bone) => /RightHand$/.test(bone.name))];
+    for (let i = 0; i < hand.length; i++) {
+      let best = 0;
+      for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+      const side = hand[i] = handOf(bones[skinIndex.getComponent(i, best)].name);
+      if (!side || wrist[side - 1] < 0) continue;
+      handBones[side - 1] = bones[wrist[side - 1]];
+      // Where the vertex is for the hand bone: a mesh on the bone then draws it where the skin has it in the bind pose.
+      hullPoints[side - 1].push(new THREE.Vector3().fromBufferAttribute(position, i)
+        .applyMatrix4(mesh.bindMatrix).applyMatrix4(boneInverses[wrist[side - 1]]));
+    }
+    return drape.addMesh(mesh, { margin: settings.margin, triangles: (a, b, c) => !(hand[a] && hand[b] && hand[c]) });
+  });
+  hullPoints.forEach((points, side) => {
+    const bone = handBones[side];
+    if (!bone || points.length < 4) return;
+    const corners: number[] = [];
+    for (const face of new ConvexHull().setFromPoints(points).faces) {
+      let edge = face.edge;
+      do {
+        corners.push(...edge.head().point.toArray());
+        edge = edge.next;
+      } while (edge !== face.edge);
+    }
+    const geometry = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(corners, 3));
+    const mitten = new THREE.Mesh(geometry);
+    mitten.visible = false;
+    bone.add(mitten);
+    colliders.push(drape.addMesh(mitten, { margin: settings.margin }));
+  });
+  // The clips rest the hands a few millimetres off the thighs, closer than the two collision
+  // margins and the cloth between them need: the cloth then has nowhere to be but inside the leg
+  // or outside the hand. So after every animation update the arms are opened at the shoulder by
+  // the degree or two that gives the cloth its room.
+  const bonesNamed = (pattern: RegExp) => actorBones.find((bone) => pattern.test(bone.name)) as THREE.Bone | undefined;
+  const clearance = ['Left', 'Right'].map((name, side) => {
+    const thigh = bonesNamed(new RegExp(`${name}UpLeg$`)), knee = bonesNamed(new RegExp(`${name}Leg$`));
+    const arm = bonesNamed(new RegExp(`${name}Arm$`));
+    // A spread of the mitten's corners is enough to find its nearest one.
+    const points = hullPoints[side].filter((_, i) => i % Math.max(1, Math.floor(hullPoints[side].length / 80)) === 0);
+    return { thigh, knee, arm, hand: handBones[side], points, radius: new Float32Array(8), angle: 0 };
+  });
+  const thighStart = new THREE.Vector3(), thighEnd = new THREE.Vector3(), along = new THREE.Vector3();
+  const probe = new THREE.Vector3(), outward = new THREE.Vector3(), shoulder = new THREE.Vector3(), wrist = new THREE.Vector3();
+  const turn = new THREE.Quaternion(), parentTurn = new THREE.Quaternion();
+  /** Distance from the thigh's axis and position along it (0 at the hip, 1 at the knee) of `probe`; sets `outward`. */
+  const fromThigh = () => {
+    const t = THREE.MathUtils.clamp(outward.subVectors(probe, thighStart).dot(along) / along.lengthSq(), 0, 1);
+    outward.subVectors(probe, thighStart).addScaledVector(along, -t);
+    return { distance: outward.length(), t };
+  };
+  actor.updateMatrixWorld(true);
+  for (const leg of clearance) {
+    if (!leg.thigh || !leg.knee) continue;
+    leg.thigh.getWorldPosition(thighStart);
+    along.subVectors(leg.knee.getWorldPosition(thighEnd), thighStart);
+    // How thick the thigh is along its length, from the skin that follows it.
+    for (const mesh of skinned(actor)) {
+      const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+      for (let i = 0; i < skinIndex.count; i++) {
+        let best = 0;
+        for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+        if (mesh.skeleton.bones[skinIndex.getComponent(i, best)] !== leg.thigh) continue;
+        mesh.getVertexPosition(i, probe).applyMatrix4(mesh.matrixWorld);
+        const { distance, t } = fromThigh();
+        const bin = Math.min(7, Math.floor(8 * t));
+        leg.radius[bin] = Math.max(leg.radius[bin], distance);
+      }
+    }
+  }
+  /** Open the arms where a hand is closer to its thigh than the cloth needs. Call after the mixer. */
+  const clearHands = () => {
+    if (query.get('clear') === '0') return;
+    actor.updateMatrixWorld(true);
+    const wanted = 2 * settings.margin + 0.012;
+    for (const leg of clearance) {
+      if (!leg.thigh || !leg.knee || !leg.arm || !leg.hand) continue;
+      leg.thigh.getWorldPosition(thighStart);
+      along.subVectors(leg.knee.getWorldPosition(thighEnd), thighStart);
+      let nearest = Infinity;
+      const away = new THREE.Vector3();
+      for (const point of leg.points) {
+        probe.copy(point).applyMatrix4(leg.hand.matrixWorld);
+        const { distance, t } = fromThigh();
+        const gap = distance - leg.radius[Math.min(7, Math.floor(8 * t))];
+        if (gap < nearest) {
+          nearest = gap;
+          away.copy(outward).normalize();
+        }
+      }
+      leg.arm.getWorldPosition(shoulder);
+      leg.hand.getWorldPosition(wrist).sub(shoulder);
+      const target = Math.min(0.35, Math.max(0, wanted - nearest) / wrist.length());
+      // Eased, so that a hand brushing past the thigh does not make the arm twitch.
+      leg.angle += (target - leg.angle) * 0.25;
+      if (leg.angle < 1e-4) continue;
+      turn.setFromAxisAngle(probe.crossVectors(wrist, away).normalize(), leg.angle);
+      leg.arm.parent!.getWorldQuaternion(parentTurn);
+      leg.arm.quaternion.premultiply(parentTurn).premultiply(turn).premultiply(parentTurn.invert());
+    }
+  };
+
+  // Extra margin on the hands (see MeshCollider.vertexMargin), off unless asked for: /?character&hands=0.01
+  const fitHands = () => {
+    const extra = Number(query.get('hands') ?? 0);
+    for (const collider of colliders) {
+      const mesh = collider.mesh as THREE.SkinnedMesh;
+      if (!mesh.isSkinnedMesh) continue;
+      const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+      const margins = new Float32Array(skinIndex.count);
+      for (let i = 0; i < margins.length; i++) {
+        let weight = 0;
+        for (let k = 0; k < 4; k++) {
+          if (/Hand/.test(mesh.skeleton.bones[skinIndex.getComponent(i, k)].name)) weight += skinWeight.getComponent(i, k);
+        }
+        margins[i] = extra * weight;
+      }
+      collider.vertexMargin = margins;
+    }
+  };
+  fitHands();
+  drape.addPlane(new THREE.Vector3(0, 1, 0), 0);
+
+  // A mesh this fine has very light vertices, and at 5 iterations the optimizer diverges when the
+  // cloth is stiff for its weight (see README, "Stability"), so the dress is softer than the sheet.
+  const materialSettings = { density: 0.3, stretchStiffness: 6, areaStiffness: 12, bendStiffness: 1.5e-3, friction: 0.3 };
+  const dressMaterial = new THREE.MeshStandardMaterial({ color: 0xc8423c, roughness: 0.75, side: THREE.DoubleSide });
+  let cloth: DrapeCloth | null = null;
+  let attachment: Attachment | null = null;
+  let building = false;
+  let stepping = false;
+
+  async function rebuild() {
+    if (building) return;
+    building = true;
+    while (stepping) await new Promise((resolve) => setTimeout(resolve, 10));
+    if (cloth) {
+      drape.removeCloth(cloth);
+      scene.remove(cloth.mesh);
+      cloth.mesh.geometry.dispose();
+      cloth = null;
+    }
+    // The dress is cut with the arms out to the sides and the arms then come down onto it. Cut in
+    // the standing pose, the skirt would be built around the hands hanging at the hips, and a hand
+    // that starts inside the skirt stays there and drags it along.
+    mixer.stopAllAction();
+    armsOut.forEach(({ p, q }, i) => {
+      actorBones[i].position.copy(p);
+      actorBones[i].quaternion.copy(q);
+    });
+    actor.rotation.y = shown.rotation.y = 0;
+    actor.updateMatrixWorld(true);
+    drape.placeColliders();
+    show(pose());
+    const body = sampleBody(skinned(actor));
+    const { geometry, pinned } = buildDress(body, { segments: settings.segments, hem: settings.hem, flare: settings.flare, ease: 0.015 });
+    const mesh = new THREE.Mesh(geometry, dressMaterial);
+    mesh.castShadow = mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    try {
+      cloth = await drape.addCloth(mesh, { pin: pinned, material: materialSettings });
+      attachment = new Attachment(pinned, geometry.getAttribute('position').array, body);
+    } catch (error) {
+      stats.textContent = String(error);
+    }
+    // While an action fades in the mixer blends it with the pose above, which lowers the arms.
+    current = actions[settings.animation] ?? actions.idle;
+    current.reset().fadeIn(ARMS_DOWN).play();
+    building = false;
+  }
+
+  const gui = new GUI({ title: 'three-drape: dress' });
+  const characterFolder = gui.addFolder('character');
+  characterFolder.add(settings, 'animation', Object.keys(actions)).onChange((name: string) => playAnimation(name));
+  characterFolder.add(settings, 'speed', 0, 1.5, 0.05).name('animation speed');
+  characterFolder.add(settings, 'turn', -2, 2, 0.1).name('turn (rad/s)');
+  const marginControl = characterFolder.add(settings, 'margin', 0.002, 0.03, 0.001).name('collision margin')
+    .onChange((margin: number) => colliders.forEach((collider) => (collider.margin = margin)));
+  // Only cloth vertices collide, so a cloth triangle cuts across a knee by about d^2 / (8 R) for
+  // edges of length d on a curve of radius R: a coarser dress needs a larger margin to hide that.
+  const fitMargin = () => marginControl.setValue(Math.min(0.03, Math.max(0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3))));
+  fitMargin();
+  const dressFolder = gui.addFolder('dress');
+  dressFolder.add(settings, 'segments', [32, 40, 56, 72, 96]).name('resolution').onChange(() => {
+    fitMargin();
+    fitHands();
+    rebuild();
+  });
+  dressFolder.add(settings, 'hem', 0.25, 0.95, 0.05).name('hem height (m)').onFinishChange(rebuild);
+  dressFolder.add(settings, 'flare', 0, 0.8, 0.05).onFinishChange(rebuild);
+  dressFolder.addColor(dressMaterial, 'color');
+  const materialFolder = gui.addFolder('material');
+  const applyMaterial = () => cloth && Object.assign(cloth.material, materialSettings);
+  materialFolder.add(materialSettings, 'stretchStiffness', 1, 100, 1).name('stretch').onChange(applyMaterial);
+  materialFolder.add(materialSettings, 'areaStiffness', 1, 100, 1).name('area').onChange(applyMaterial);
+  materialFolder.add(materialSettings, 'bendStiffness', 0, 0.02, 0.0005).name('bend').onChange(applyMaterial);
+  materialFolder.add(materialSettings, 'density', 0.05, 1, 0.05).onChange(applyMaterial);
+  materialFolder.add(materialSettings, 'friction', 0, 1.5, 0.05).onChange(applyMaterial);
+  const windFolder = gui.addFolder('wind');
+  windFolder.add(settings, 'windX', -10, 10, 0.5).name('x (m/s)');
+  windFolder.add(settings, 'windZ', -10, 10, 0.5).name('z (m/s)');
+  windFolder.add(drape.params, 'windDrag', 0, 3, 0.05).name('air drag');
+  const solverFolder = gui.addFolder('solver').close();
+  const substepControl = solverFolder.add(settings, 'substepsPerFrame', 1, 8, 1).name('substeps / frame');
+  solverFolder.add(settings, 'rate', [120, 180, 240, 300]).name('substeps / second').onChange((rate: number) => {
+    drape.params.dt = 1 / rate;
+    substepControl.setValue(Math.round(rate / 60));
+  });
+  solverFolder.add(drape.params, 'iterations', 1, 30, 1);
+  solverFolder.add(drape.params, 'damping', 0, 5, 0.1);
+  solverFolder.add(drape.params, 'velocitySmoothing', 0, 0.3, 0.005).name('velocity smoothing');
+  solverFolder.add(drape.params, 'selfContact').name('cloth-cloth contact');
+  gui.add(settings, 'paused');
+  gui.add(settings, 'reset');
+  gui.add(settings, 'sheet').name('sheet demo');
+
+  await rebuild();
+
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  /** One display frame of simulation: pose the actor, move the pins, step, then show that pose. */
+  const advance = () => {
+    const frame = settings.substepsPerFrame * drape.params.dt;
+    mixer.update(frame * settings.speed);
+    actor.rotation.y += settings.turn * frame;
+    clearHands();
+    actor.updateMatrixWorld(true);
+    attachment!.apply(cloth!);
+    const snapshot = pose(), heading = actor.rotation.y;
+    drape.params.wind = [settings.windX, 0, settings.windZ];
+    stepping = true;
+    const started = performance.now();
+    return drape.step(frame).then(() => {
+      fps.stepped++;
+      show(snapshot);
+      shown.rotation.y = heading;
+    }).finally(() => {
+      stepping = false;
+      // A step that took longer than a display frame goes straight on to the next: waiting for the
+      // next frame would round a 20 ms step up to two frames, 30 cloth updates a second instead of
+      // 50. A faster step waits for the frame, which keeps the dress at real time.
+      if (ready() && performance.now() - started >= 1000 / 60) advance();
+    });
+  };
+  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !stepping;
+
+  // Frames drawn and cloth updates finished, counted over half a second.
+  const fps = { drawn: 0, stepped: 0, since: performance.now(), display: 0, cloth: 0 };
+  const countFps = () => {
+    fps.drawn++;
+    const elapsed = performance.now() - fps.since;
+    if (elapsed < 500) return;
+    fps.display = (fps.drawn * 1000) / elapsed;
+    fps.cloth = (fps.stepped * 1000) / elapsed;
+    fps.drawn = fps.stepped = 0;
+    fps.since = performance.now();
+  };
+  let smoothed = 0;
+  renderer.setAnimationLoop(() => {
+    countFps();
+    if (ready()) advance();
+    if (cloth) {
+      smoothed += (drape.lastStepMs - smoothed) * 0.1;
+      stats.textContent =
+        `backend   ${drape.backend} ${drape.backend === 'webgpu' ? drape.precision : ''}\n` +
+        `dress     ${cloth.vertexCount} vertices\n` +
+        `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
+        `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
+        `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time\n` +
+        `contacts  ${drape.params.selfContact ? `${cloth.solver.contacts.count} pairs` : 'off'}`;
+    }
+    renderer.render(scene, camera);
+  });
+  /**
+   * For checking stability from the console: restart, play `animation` for `frames` display frames
+   * as fast as the solver goes, and report the longest dress edge seen (its rest length is ~5 cm).
+   */
+  const bench = async (animation: string, frames = 360, setup?: () => void) => {
+    settings.paused = true;
+    while (stepping) await new Promise((resolve) => setTimeout(resolve, 10));
+    settings.animation = 'idle';
+    await rebuild();
+    setup?.();
+    playAnimation(animation);
+    const geometry = cloth!.mesh.geometry, index = geometry.getIndex()!.array;
+    let longest = 0, longestAt = 0, failedAt = 0;
+    const started = performance.now();
+    for (let f = 1; f <= frames && !failedAt; f++) {
+      await advance();
+      const p = geometry.getAttribute('position').array;
+      let edge = 0;
+      for (let t = 0; t < index.length; t += 3) {
+        for (let k = 0; k < 3; k++) {
+          const a = 3 * index[t + k], b = 3 * index[t + ((k + 1) % 3)];
+          edge = Math.max(edge, Math.hypot(p[a] - p[b], p[a + 1] - p[b + 1], p[a + 2] - p[b + 2]));
+        }
+      }
+      if (!(edge < 1e6)) failedAt = f;
+      else if (edge > longest) { longest = edge; longestAt = f; }
+    }
+    return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
+      `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
+  };
+  Object.assign(window, { drape, scene, getCloth: () => cloth, settings, advance, playAnimation, bench });
+}
