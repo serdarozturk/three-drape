@@ -710,7 +710,7 @@ export async function run(ui: Widget) {
   let surface: SmoothSurface | null = null;
   // The shirt: a second cloth over the dress. The two do not collide with each other; the shirt
   // keeps clear of the bodice with a larger collider contact radius of its own.
-  const shirtMaterial = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85, side: THREE.DoubleSide });
+  const shirtMaterial = new THREE.MeshStandardMaterial({ color: 0xf2eadb, roughness: 0.85, side: THREE.DoubleSide });
   // The shirt and the dress do not feel each other, so the skirt can come through a piece of the
   // shirt that hangs over it. That is hidden in the drawing: the shirt is always drawn over the dress.
   const layer = () => layerGarments([surface?.mesh, shirt?.surface.mesh].filter((mesh): mesh is THREE.Mesh => !!mesh));
@@ -891,6 +891,7 @@ export async function run(ui: Widget) {
     if (which === 'shirt') return shirt;
     return cloth && dress && surface ? { cloth, surface, rest: dress.rest, faces: dress.faces, pinned: dress.pinned } : null;
   };
+  let wasCut = false; // the clothes worn now have a cut in them
   async function cutDress(path: number[], which: Garment = 'dress') {
     const worn = garment(which);
     if (!worn || building || path.length < 2) return;
@@ -901,6 +902,7 @@ export async function run(ui: Widget) {
     const cut = cutAlong(count, worn.faces, path);
     const total = cut.source.length;
     if (total === count) { building = false; return; }
+    wasCut = true;
     const before = worn.cloth, now = before.mesh.geometry.getAttribute('position').array as Float32Array;
     const shots = playback.shots, a = shots[shots.length - 2], b = shots[shots.length - 1];
     const was = a && (which === 'shirt' ? a.shirt : a.cloth), is = b && (which === 'shirt' ? b.shirt : b.cloth);
@@ -1098,9 +1100,41 @@ export async function run(ui: Widget) {
   renderer.domElement.addEventListener('pointerup', endStroke);
   renderer.domElement.addEventListener('pointercancel', endStroke);
 
-  async function rebuild() {
-    if (building) return;
+  // A request that arrives while the clothes are being made is not dropped (the last change to a
+  // setting would be lost): they are made once more when this round is done.
+  let rebuildAgain = false, settling = false, frozen = false;
+  const SETTLE = 0.3; // seconds the cloth is given after the arms are down
+  // In the middle of the scene while the picture is held: what is going on, and that new clothes
+  // come without the cuts made in the old ones. The second part stays up a little longer.
+  const notice = document.createElement('div');
+  notice.className = 'notice';
+  notice.setAttribute('role', 'status');
+  notice.hidden = true;
+  const noticeTitle = document.createElement('strong'), noticeNote = document.createElement('span');
+  notice.append(noticeTitle, noticeNote);
+  stage.appendChild(notice);
+  const CUTS_NOTE = 2000; // ms
+  let noticeTimer = 0, cutsLost = false;
+  function showNotice(dressing: boolean): void {
+    clearTimeout(noticeTimer);
+    noticeTitle.textContent = dressing ? 'Dressing…' : 'New clothes';
+    noticeNote.textContent = cutsLost ? 'Your cuts were reset.' : '';
+    notice.hidden = !dressing && !cutsLost;
+    if (!dressing && cutsLost) {
+      cutsLost = false;
+      noticeTimer = window.setTimeout(() => (notice.hidden = true), CUTS_NOTE);
+    }
+  }
+  async function rebuild(): Promise<void> {
+    if (building || settling) {
+      rebuildAgain = true;
+      return;
+    }
     building = true;
+    frozen = true;
+    cutsLost ||= wasCut;
+    wasCut = false;
+    showNotice(true);
     while (stepping) await new Promise((resolve) => setTimeout(resolve, 10));
     if (cloth) {
       drape.removeCloth(cloth);
@@ -1189,6 +1223,25 @@ export async function run(ui: Widget) {
     current = actions[settings.animation] ?? actions.idle;
     current.reset().fadeIn(ARMS_DOWN).play();
     building = false;
+    /*
+     * The clothes are made on the T pose and the arms then come down with the cloth simulated, which
+     * takes a second and is not something to watch. So that second is simulated with the picture
+     * held: nothing is drawn from the moment the old clothes go until the new ones hang, and then
+     * the newest state is shown at once.
+     */
+    if (!rebuildAgain && cloth) {
+      settling = true;
+      const frame = settings.substepsPerFrame * drape.params.dt;
+      for (let time = 0; time < ARMS_DOWN + SETTLE && !rebuildAgain; time += frame) await advance();
+      settling = false;
+      playback.shots.splice(0, playback.shots.length - 1); // straight to the last of them
+    }
+    if (rebuildAgain) {
+      rebuildAgain = false;
+      return rebuild();
+    }
+    frozen = false;
+    showNotice(false);
   }
 
   // Every setting, for those who want them: shown by the widget's `advanced` switch.
@@ -1221,7 +1274,7 @@ export async function run(ui: Widget) {
     if (settings.segments === QUALITY[name].segments) rebuild();
     else segmentsControl.setValue(QUALITY[name].segments);
   });
-  dressFolder.add(settings, 'hem', 0.25, 0.95, 0.05).name('hem height (m)').onFinishChange(rebuild);
+  const hemControl = dressFolder.add(settings, 'hem', 0.25, 0.95, 0.05).name('hem height (m)').onFinishChange(rebuild);
   dressFolder.add(settings, 'flare', 0, 0.8, 0.05).onFinishChange(rebuild);
   const colorControl = dressFolder.addColor(dressMaterial, 'color');
   // One button turns the blade on and off. While it is on, dragging cuts and does not turn the
@@ -1255,7 +1308,7 @@ export async function run(ui: Widget) {
   let resume: { animation: string; turn: number } | null = null;
   const cutButton = dressFolder.add(settings, 'cut').name('cut the clothes');
   const shirtControl = dressFolder.add(settings, 'shirt').onChange(() => { fitMargin(); rebuild(); });
-  dressFolder.addColor(shirtMaterial, 'color').name('shirt color');
+  const shirtColorControl = dressFolder.addColor(shirtMaterial, 'color').name('shirt color');
   const mirrorControl = dressFolder.add(settings, 'mirror').name('floor reflection').onChange(showMirror);
   const materialFolder = gui.addFolder('material');
   const applyMaterial = () => {
@@ -1303,7 +1356,24 @@ export async function run(ui: Widget) {
   const motion = choice('Motion', motions, settings.animation, pick);
   const dance = choice('Dance', DANCES, settings.animation, pick);
   const quality = choice('Quality', Object.keys(QUALITY), settings.quality, (name) => qualityControl.setValue(name));
-  const shirtSwitch = toggle('T-shirt', settings.shirt, (on) => shirtControl.setValue(on));
+  // Light, low in saturation, so each sits with any of the dress colours: cream, blush, sky, sage, butter.
+  const SHIRT_COLORS = ['#f2eadb', '#f1d0c8', '#cddff0', '#cfdfc6', '#f3e3ab'];
+  const shirtColor = swatches('Shirt colour', SHIRT_COLORS, SHIRT_COLORS[0], (picked) => {
+    shirtMaterial.color.set(picked);
+    shirtColorControl.updateDisplay();
+  });
+  shirtColor.element.hidden = !settings.shirt;
+  const shirtSwitch = toggle('T-shirt', settings.shirt, (on) => {
+    shirtColor.element.hidden = !on;
+    shirtControl.setValue(on);
+  });
+  // Skirt length: the slider runs from short to long, the setting is the hem's height above the floor.
+  const HEM_SPAN = 1.15;
+  const length = slider('Length', 0.4, 0.8, HEM_SPAN - settings.hem, (long) => {
+    settings.hem = +(HEM_SPAN - long).toFixed(2);
+    hemControl.updateDisplay();
+    rebuild();
+  }, true);
   const wind = slider('Wind', 0, 8, settings.windX, (speed) => {
     settings.windX = speed;
     windControl.updateDisplay();
@@ -1372,15 +1442,14 @@ export async function run(ui: Widget) {
     cutAction.active(settings.blade);
     pauseAction.set(settings.paused ? 'Play' : 'Pause');
   };
-  const choices = document.createElement('div'), buttons = document.createElement('div');
-  choices.className = 'choices';
+  const choices = document.createElement('div'), clothes = document.createElement('div'), buttons = document.createElement('div');
+  choices.className = clothes.className = 'choices';
   buttons.className = 'actions';
-  choices.append(motion.element, dance.element, quality.element, color.element, shirtSwitch.element, wind.element, mirrorSwitch.element);
+  choices.append(motion.element, dance.element, quality.element, wind.element, mirrorSwitch.element);
+  clothes.append(color.element, length.element, shirtSwitch.element, shirtColor.element);
   buttons.append(cutAction.element, pauseAction.element, resetAction.element, advancedSwitch.element);
-  ui.controls.append(choices, buttons);
+  ui.controls.append(choices, clothes, buttons);
 
-  await rebuild();
-  status.textContent = drape.backend === 'webgpu' ? 'WebGPU' : 'CPU';
 
   new ResizeObserver(() => {
     if (!stage.clientWidth || !stage.clientHeight) return;
@@ -1439,7 +1508,7 @@ export async function run(ui: Widget) {
     if (behind > 3 * frame) schedule.origin = now - (schedule.simulated + 3 * frame) * 1000;
     return behind > -0.5 * frame;
   };
-  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !stepping && inSight;
+  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !settling && !stepping && inSight;
 
   // Frames drawn and cloth updates finished, counted over half a second.
   const fps = { drawn: 0, stepped: 0, since: performance.now(), display: 0, cloth: 0 };
@@ -1453,12 +1522,17 @@ export async function run(ui: Widget) {
     fps.since = performance.now();
   };
   let smoothed = 0;
+  await rebuild(); // here, not earlier: it steps the simulation (see the end of rebuild)
   renderer.setAnimationLoop((time: number) => {
     countFps();
     schedule.frame = performance.now();
     if (ready() && due()) advance();
     // The frame's own time, not the time this callback happens to run: display frames are evenly
     // spaced, callbacks are not, and the playback clock should move by the same amount every frame.
+    if (frozen) {
+      status.textContent = 'Dressing';
+      return; // the last picture stays up (see rebuild)
+    }
     present(time);
     if (cloth) {
       smoothed += (drape.lastStepMs - smoothed) * 0.1;

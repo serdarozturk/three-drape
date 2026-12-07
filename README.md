@@ -46,7 +46,7 @@ npm run dev
 
 Open the printed URL. The page is the showcase (`index.html`, `demo/page.css`): the dress on an
 animated, rigged character runs in a widget on it (see "Dress on a character"), with a handful of
-controls (motion, dance, quality, dress colour, wind, T-shirt, floor reflection, cut, pause, reset).
+controls (motion, dance, quality, wind, floor reflection; dress colour, skirt length, T-shirt and its colour; cut, pause, reset).
 The floor is a dimmed mirror: the scene is drawn a second time for it at half the resolution,
 which did not change the frame time here (16.4 ms at `high`, walking, with and without it). Its `Advanced` switch
 (or `/?advanced`) shows every setting and the timings. Two more scenes take the whole window and
@@ -381,7 +381,10 @@ made (`buildShirt`): a front and a back panel are cut flat from one T-shaped pat
 with the arms out to the sides, and sewn along the sides, the sleeves and the shoulders. Sewing is
 sharing vertices: both panels are cut on the same grid, so the seam vertices of the two coincide.
 The flat panels are the cloth's rest shape; it starts wrapped around the body
-(`addCloth(mesh, { start })`) and the solver lets it settle as the arms come down. Under the shirt
+(`addCloth(mesh, { start })`) and the solver lets it settle as the arms come down. That second of dressing is simulated with the picture held
+(`rebuild` in `demo/character.ts` steps the solver for 1.3 simulated seconds while the status
+reads "Dressing"), so the T pose is never drawn; a notice in the middle of the scene says so, and
+that cuts made in the old clothes are gone. Under the shirt
 the dress keeps its bodice; where it comes through the shirt, `layerGarments` hides it. The shirt settles and holds standing and walking.
 It does not hold in the run: within some seconds an arm or a shoulder comes out through a sleeve or
 the neck, differently from one try to the next. Cloth caught between the upper arm and the ribs

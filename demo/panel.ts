@@ -58,7 +58,7 @@ export function toggle(label: string, value: boolean, changed: (value: boolean) 
 }
 
 /** A number on a slider. */
-export function slider(label: string, min: number, max: number, value: number, changed: (value: number) => void): Control<number> {
+export function slider(label: string, min: number, max: number, value: number, changed: (value: number) => void, onRelease = false): Control<number> {
   const input = document.createElement('input');
   input.type = 'range';
   input.min = String(min);
@@ -66,11 +66,12 @@ export function slider(label: string, min: number, max: number, value: number, c
   input.step = String((max - min) / 20);
   input.value = String(value);
   input.setAttribute('aria-label', label);
-  input.addEventListener('input', () => changed(Number(input.value)));
+  // `onRelease`: report when the handle is let go, for a setting that is costly to apply.
+  input.addEventListener(onRelease ? 'change' : 'input', () => changed(Number(input.value)));
   return { element: group(label, input), set: (now) => (input.value = String(now)) };
 }
 
-/** One of a few colours. */
+/** One of a few colours, or any other from the system's colour picker (the last, rainbow swatch). */
 export function swatches(label: string, colors: string[], value: string, picked: (color: string) => void): Control<string> {
   const row = document.createElement('div');
   row.className = 'swatches';
@@ -86,7 +87,26 @@ export function swatches(label: string, colors: string[], value: string, picked:
     row.appendChild(button);
     return button;
   });
-  const set = (now: string) => buttons.forEach((button, index) => button.setAttribute('aria-pressed', String(colors[index] === now)));
+  // A label around the colour input: pressing the swatch opens the picker, on a phone as well.
+  const custom = document.createElement('label');
+  custom.className = 'custom';
+  custom.title = 'Pick any colour';
+  const input = document.createElement('input');
+  input.type = 'color';
+  input.setAttribute('aria-label', `${label}: pick any colour`);
+  input.addEventListener('input', () => {
+    set(input.value);
+    picked(input.value);
+  });
+  custom.appendChild(input);
+  row.appendChild(custom);
+  const set = (now: string) => {
+    buttons.forEach((button, index) => button.setAttribute('aria-pressed', String(colors[index] === now)));
+    const own = !colors.includes(now);
+    custom.classList.toggle('on', own);
+    custom.style.background = own ? now : '';
+    input.value = now;
+  };
   set(value);
   return { element: group(label, row), set };
 }
