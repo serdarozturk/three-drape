@@ -3,16 +3,93 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>three-drape</title>
-    <style>
-      html, body { margin: 0; height: 100%; background: #14161a; color: #d7dbe0; font: 13px/1.4 ui-monospace, Menlo, monospace; }
-      canvas { display: block; }
-      #stats { position: fixed; left: 12px; top: 12px; white-space: pre; pointer-events: none; }
-      #report { position: fixed; inset: 0; padding: 16px; white-space: pre-wrap; overflow: auto; display: none; }
-    </style>
+    <title>three-drape: learned cloth for Three.js</title>
+    <meta name="description" content="A Three.js port of the Neural Deformable Optimizer (NeDO): a learned cloth solver that runs on WebGPU. Try the live dress demo." />
   </head>
   <body>
-    <div id="stats"></div>
+    <div class="page">
+      <header class="top">
+        <a class="mark" href="./"><span class="mark-dot"></span>three-drape</a>
+        <nav>
+          <a href="#use">Use it</a>
+          <a href="https://github.com/serdarozturk/three-drape">GitHub</a>
+        </nav>
+      </header>
+
+      <section class="hero">
+        <p class="eyebrow">Learned cloth for Three.js, on WebGPU</p>
+        <h1>A dress that is simulated<br />while you watch it.</h1>
+        <p class="lead">
+          three-drape ports the <a href="https://zhoujingyu.com/nedo/">Neural Deformable Optimizer</a>
+          to WGSL compute shaders and adds what it takes to dress an animated character. Nothing below
+          is a recording: the cloth is solved on your GPU, frame by frame.
+        </p>
+      </section>
+
+      <section class="widget" aria-label="Live demo">
+        <div class="widget-bar">
+          <span class="lights"><i></i><i></i><i></i></span>
+          <span class="widget-title">dress.live</span>
+          <span class="status" id="status">Loading</span>
+        </div>
+        <div class="stage" id="stage">
+          <pre id="stats" hidden></pre>
+        </div>
+        <div class="controls" id="controls"></div>
+      </section>
+      <p class="tip">Drag to look around, scroll or pinch to zoom. Press <b>Cut the clothes</b>, then drag across the dress.</p>
+
+      <section class="features">
+        <article>
+          <h3>A network in place of the solver</h3>
+          <p>NeDO turns the energy gradient of an implicit cloth step into a position update with a small graph network. Five iterations a substep are enough.</p>
+        </article>
+        <article>
+          <h3>Your character is the collider</h3>
+          <p>Any mesh collides with the cloth, skinned and animated ones too. The dress follows the bones it is pinned to and rests on the rest.</p>
+        </article>
+        <article>
+          <h3>Simulated coarse, drawn smooth</h3>
+          <p>The cost grows with the vertex count, so the cloth is solved on a coarse mesh and drawn on a subdivided one.</p>
+        </article>
+        <article>
+          <h3>Cut it, layer it</h3>
+          <p>Cloth can be cut open along its edges while it moves, and garments worn over one another are drawn in their order.</p>
+        </article>
+      </section>
+
+      <section class="use" id="use">
+        <div>
+          <h2>Use it</h2>
+          <p>Hand it a mesh, tell it what the cloth may hit, and step it in your render loop. The result is written back into the mesh's geometry.</p>
+          <p class="links">
+            <a class="button" href="https://github.com/serdarozturk/three-drape">Source and docs on GitHub</a>
+          </p>
+        </div>
+        <pre class="code"><code><span class="k">import</span> { Drape } <span class="k">from</span> <span class="s">'three-drape'</span>;
+
+<span class="k">const</span> drape = <span class="k">await</span> Drape.create({ weights: <span class="s">'/nedo-weights.bin'</span> });
+<span class="k">const</span> cloth = <span class="k">await</span> drape.addCloth(mesh, { pin: (p) =&gt; p.y &gt; 1.9 });
+drape.addPlane();         <span class="c">// ground at y = 0</span>
+drape.addMesh(character); <span class="c">// any mesh, skinned or animated</span>
+
+renderer.setAnimationLoop(() =&gt; {
+  drape.step(1 / 60);     <span class="c">// writes into mesh.geometry</span>
+  renderer.render(scene, camera);
+});</code></pre>
+      </section>
+
+      <footer>
+        <p>
+          three-drape is an independent project under the Apache License 2.0, not affiliated with or
+          endorsed by the NeDO authors. It is derived from
+          <a href="https://github.com/zhojyu/nedo">NeDO</a> by Jingyu Zhou, Chenyang Zhou, Junjie Cao,
+          Miles Macklin and Anka He Chen; the pretrained network is theirs. The character is the Xbot
+          model from the three.js examples.
+        </p>
+        <p>The demo needs a browser with WebGPU. Without it the solver falls back to the CPU and is slow.</p>
+      </footer>
+    </div>
     <div id="report"></div>
     <script type="module" src="/demo/main.ts"></script>
   </body>

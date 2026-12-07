@@ -44,8 +44,18 @@ npm install
 npm run dev
 ```
 
-Open the printed URL. `/?character` is a dress on an animated, rigged character (see "Dress on a
-character"). `/?selftest` checks the WebGPU solver against the CPU reference and prints timings.
+Open the printed URL. The page is the showcase (`index.html`, `demo/page.css`): the dress on an
+animated, rigged character runs in a widget on it (see "Dress on a character"), with a handful of
+controls (motion, quality, dress colour, wind, T-shirt, floor reflection, cut, pause, reset).
+The floor is a dimmed mirror: the scene is drawn a second time for it at half the resolution,
+which did not change the frame time here (16.4 ms at `high`, walking, with and without it). Its `Advanced` switch
+(or `/?advanced`) shows every setting and the timings. Two more scenes take the whole window and
+are for checking and measuring: `/?selftest` checks the WebGPU solver against the CPU reference and
+prints timings, and `/?sheet` (`demo/sheet.ts`) is the reference's cloth-sphere scene, in which the
+sheet figures in this README were measured ("the demo" in those sections).
+
+`npm run build` writes the page to `dist/` with relative paths, so it can be served from any
+folder.
 
 ```bash
 npm test
@@ -112,7 +122,7 @@ against finite differences, and a drape test.
   resolves when the meshes are updated. It can be called every frame without `await`; calls made
   while a step is still running are skipped. When a step takes longer than a display frame, move
   colliders only when a step actually starts and draw them where they were for the step that just
-  resolved (see the render loop in `demo/main.ts`); otherwise the drawn collider runs ahead of the
+  resolved (see the render loop in `demo/sheet.ts`); otherwise the drawn collider runs ahead of the
   cloth and looks as if it passes through it.
 - `drape.params` and `cloth.material` are plain objects read on every step, so everything in them
   can be changed at runtime: `dt`, `iterations`, `gravity`, `damping`, `velocitySmoothing`, `wind`, `windDrag`,
@@ -270,9 +280,9 @@ Two more things were found with the dress demo:
   are unchanged (the tests and the GPU/CPU comparison give the same numbers as before). With it
   the running dress went 900 frames without failing, where before it failed within 80 to 550.
 
-## Demo settings and look
+## Sheet scene: settings and look
 
-The demo reproduces the reference's cloth-sphere scene: a 1.1 m sheet on a 31 x 31 grid dropped on
+The sheet scene (`/?sheet`) reproduces the reference's cloth-sphere scene: a 1.1 m sheet on a 31 x 31 grid dropped on
 a sphere of radius 0.2 m, with that example's material (density 0.4, stretch 20, area 40, bend
 0.003), `dt = 1/300`, 5 iterations and 5 substeps per frame. With cloth-cloth contact it ran at
 about 0.7x real time.
@@ -319,7 +329,7 @@ on each other then pass through one another and leave hard creases where the she
 
 ## Dress on a character
 
-`/?character` (`demo/character.ts`) puts a dress on three.js's Xbot (`public/models/Xbot.glb`,
+The page's widget (`demo/character.ts`) puts a dress on three.js's Xbot (`public/models/Xbot.glb`,
 from the three.js examples) and plays its clips. The dress is a tube built around the body; the
 bodice rows are pinned and follow the skin weights of the nearest body vertex, the skirt is free.
 Both skinned meshes are colliders through `drape.addMesh`, hands included, so a hand on the hip
@@ -336,7 +346,7 @@ off the thighs, less than the two collision margins and the cloth need: the clot
 nowhere to be but inside the leg, where it vanished, or outside the hand, which the skirt then
 wrapped for good. No contact rule tried got out of that, so the pose is corrected instead: after
 every animation update `clearHands` opens each arm at the shoulder by the degree or two that
-leaves two margins and 12 mm between mitten and thigh (`/?character&clear=0` and `&hull=0`
+leaves two margins and 12 mm between mitten and thigh (`/?clear=0` and `&hull=0`
 switch the two off; `&hands=0.012` gives the hands extra margin instead). Cloth that does end up on the wrong side of a limb stays there until `reset`. The panel changes the
 animation, its speed, turning, the dress (resolution, hem, flare), the material, wind and the
 solver. Two copies of the character are kept: one is posed for the solver, the other is drawn in
@@ -395,7 +405,8 @@ dress. Cloth-cloth contact is off in this demo and has no switch in its panel (`
 it on: it slows the dress down a lot and makes the skirt tremble), so the cut edges and loose
 strips pass through each other and through the rest of the skirt.
 
-`quality` sets the two controls below it: `low` simulates 32 segments around the waist and draws
+`quality` (the widget's Low / Medium / High, `medium` when the page opens) sets the resolution
+and the smoothing level: `low` simulates 32 segments around the waist and draws
 them subdivided twice, `medium` 40 and `high` 56, both subdivided once (`?quality=medium` in the
 URL as well). `smoothing levels` 0 draws the simulated mesh itself. Walking, a frame took 18.6 ms
 at `high` (17.8 ms unsmoothed), 14.8 ms at `medium` and 14.2 ms at `low`: `medium` is the first to
@@ -406,7 +417,7 @@ Changing the resolution also sets the collision margin, 6 mm at 56 segments and 
 square of the edge length (12 mm at 40): only cloth vertices collide, so coarser cloth cuts
 deeper across a knee.
 
-Speed, on this machine (Apple GPU), per display frame at the default 56 segments (1820 simulated
+Speed, on this machine (Apple GPU), per display frame at `high`, 56 segments (1820 simulated
 vertices): 38 ms at first, about 20 ms now. Where it went:
 
 - The time is mostly the network on the GPU, and that scales with vertices x iterations: about

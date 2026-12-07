@@ -7,9 +7,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import GUI from 'three/addons/libs/lil-gui.module.min.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ConvexHull } from 'three/addons/math/ConvexHull.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { action, choice, slider, swatches, toggle } from './panel';
 import { Drape, SmoothSurface, cutAlong, layerGarments, type DrapeCloth } from '../src/index';
 
 /** Body parts the dress is fitted around; arms and hands are left out. */
@@ -86,6 +88,8 @@ function bodyRing(body: BodySample, height: number, segments: number) {
  * coarser dress and draw it subdivided (see SmoothSurface): `segments` around the waist, `smooth`
  * levels of subdivision for drawing.
  */
+// The page starts at `medium`: `high` keeps a laptop's GPU busy all the time.
+const DEFAULT_QUALITY = 'medium';
 const QUALITY: Record<string, { segments: number; smooth: number }> = {
   low: { segments: 32, smooth: 2 },
   medium: { segments: 40, smooth: 1 },
@@ -317,19 +321,28 @@ class Attachment {
   }
 }
 
-export async function run() {
-  const stats = document.getElementById('stats')!;
+/** Where the demo lives on the page: the canvas goes into `stage`, the simple controls into `controls`. */
+export interface Widget {
+  stage: HTMLElement;
+  stats: HTMLElement;
+  status: HTMLElement;
+  controls: HTMLElement;
+}
+
+export async function run(ui: Widget) {
+  const { stage, stats, status } = ui;
   const query = new URLSearchParams(location.search);
+  const assets = import.meta.env.BASE_URL;
   const renderer = new THREE.WebGLRenderer({ antialias: true, stencil: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  renderer.setSize(innerWidth, innerHeight);
+  renderer.setSize(stage.clientWidth, stage.clientHeight);
   renderer.shadowMap.enabled = true;
-  document.body.appendChild(renderer.domElement);
+  stage.prepend(renderer.domElement);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x14161a);
-  const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 50);
-  camera.position.set(1.6, 1.35, 3.1);
+  const camera = new THREE.PerspectiveCamera(35, stage.clientWidth / stage.clientHeight, 0.05, 50);
+  camera.position.set(2, 1.46, 3.88);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.target.set(0, 0.9, 0);
   controls.update();
@@ -340,19 +353,45 @@ export async function run() {
   sun.shadow.mapSize.set(2048, 2048);
   Object.assign(sun.shadow.camera, { left: -1.5, right: 1.5, top: 2.2, bottom: -0.5, near: 0.1, far: 8 });
   scene.add(sun);
+  /*
+   * The floor is black glass: a mirror that shows the scene dimmed (the widget's Reflection switch
+   * or `?mirror=0` puts the plain grey floor back). The scene is drawn a second time for it, from under the floor, at half the
+   * resolution. Its render target gets a stencil buffer so that garments are layered in the
+   * reflection as well (see layerGarments).
+   */
+  const MIRROR_SCALE = 0.5, MIRROR_STRENGTH = 0.32;
+  const mirrorSize = () => [stage.clientWidth, stage.clientHeight].map((side) => Math.max(1, Math.round(side * renderer.getPixelRatio() * MIRROR_SCALE)));
+  const stock = (Reflector as unknown as { ReflectorShader: { fragmentShader: string } }).ReflectorShader; // not in the typings
+  const mirror = new Reflector(new THREE.PlaneGeometry(40, 40), {
+    textureWidth: mirrorSize()[0], textureHeight: mirrorSize()[1], multisample: 4,
+    shader: {
+      ...stock,
+      fragmentShader: stock.fragmentShader.replace(
+        'gl_FragColor = vec4( blendOverlay( base.rgb, color ), 1.0 );',
+        `gl_FragColor = vec4( base.rgb * ${MIRROR_STRENGTH.toFixed(2)}, 1.0 );`),
+    },
+  });
+  mirror.getRenderTarget().stencilBuffer = true;
+  mirror.rotation.x = -Math.PI / 2;
+  // The plain floor, shown when the reflection is switched off (a hidden mirror is not drawn into).
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(8, 8).rotateX(-Math.PI / 2),
     new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.95 }));
   ground.receiveShadow = true;
-  scene.add(ground);
+  scene.add(mirror, ground);
+  const showMirror = (on: boolean) => {
+    mirror.visible = on;
+    ground.visible = !on;
+  };
+  showMirror(query.get('mirror') !== '0');
 
-  stats.textContent = 'loading character ...';
+  status.textContent = 'Loading';
   let drape: Drape;
   let gltf: Awaited<ReturnType<GLTFLoader['loadAsync']>>;
   try {
     [drape, gltf] = await Promise.all([
       Drape.create({
-        weights: new URL('/nedo-weights.bin', location.href),
+        weights: new URL(`${assets}nedo-weights.bin`, location.href),
         backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
         // Air drag matters here: without it a kicked hem flies up over the character's back.
         // Cloth-cloth contact is off and has no switch here (`?contact=1` turns it on): it slows the
@@ -362,9 +401,11 @@ export async function run() {
         // a display frame instead of 3 and looked the same here (see README, "Dress on a character").
         params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: query.get('contact') === '1' },
       }),
-      new GLTFLoader().loadAsync('/models/Xbot.glb'),
+      new GLTFLoader().loadAsync(`${assets}models/Xbot.glb`),
     ]);
   } catch (error) {
+    status.textContent = 'Could not start';
+    stats.hidden = false;
     stats.textContent = String(error);
     return;
   }
@@ -406,9 +447,9 @@ export async function run() {
     animation: query.get('animation') ?? 'idle',
     speed: 1,
     turn: 0,
-    quality: query.get('quality') ?? 'high',
-    segments: Number(query.get('n') ?? QUALITY[query.get('quality') ?? 'high']?.segments ?? 56),
-    smooth: Number(query.get('smooth') ?? QUALITY[query.get('quality') ?? 'high']?.smooth ?? 1),
+    quality: query.get('quality') ?? DEFAULT_QUALITY,
+    segments: Number(query.get('n') ?? QUALITY[query.get('quality') ?? DEFAULT_QUALITY]?.segments ?? 56),
+    smooth: Number(query.get('smooth') ?? QUALITY[query.get('quality') ?? DEFAULT_QUALITY]?.smooth ?? 1),
     hem: 0.55,
     flare: 0.35,
     margin: 0.006,
@@ -423,7 +464,7 @@ export async function run() {
     blade: false,
     cut: () => {},
     shirt: query.get('shirt') === '1',
-    sheet: () => { location.search = ''; },
+    mirror: query.get('mirror') !== '0',
   };
   let current = actions[settings.animation] ?? actions.idle;
   current.play();
@@ -894,10 +935,11 @@ export async function run() {
       const last = samples[samples.length - 1], gap = Math.hypot(point[0] - last[0], point[1] - last[1]);
       for (let k = 1; k <= Math.floor(gap / 5); k++) samples.push([last[0] + ((point[0] - last[0]) * 5 * k) / gap, last[1] + ((point[1] - last[1]) * 5 * k) / gap]);
     }
+    const frame = renderer.domElement.getBoundingClientRect(); // the stroke is in window pixels
     const picked: number[] = [];
     let missedFirst = false, missedLast = false;
     for (const [x, y] of samples) {
-      raycaster.setFromCamera(new THREE.Vector2((x / innerWidth) * 2 - 1, 1 - (y / innerHeight) * 2), camera);
+      raycaster.setFromCamera(new THREE.Vector2(((x - frame.left) / frame.width) * 2 - 1, 1 - ((y - frame.top) / frame.height) * 2), camera);
       // The nearest as drawn: the shirt is drawn over the dress, so it wins when it is a little behind.
       const seen = (found: THREE.Intersection) => found.distance - (found.object === shirt?.surface.mesh ? 0.1 : 0);
       const hit = raycaster.intersectObjects(all, false).sort((a, b) => seen(a) - seen(b))[0];
@@ -1054,9 +1096,10 @@ export async function run() {
     building = false;
   }
 
-  const gui = new GUI({ title: 'three-drape: dress' });
+  // Every setting, for those who want them: shown by the widget's `advanced` switch.
+  const gui = new GUI({ title: 'Advanced', container: stage });
   const characterFolder = gui.addFolder('character');
-  characterFolder.add(settings, 'animation', Object.keys(actions)).onChange((name: string) => playAnimation(name));
+  const animationControl = characterFolder.add(settings, 'animation', Object.keys(actions)).onChange((name: string) => playAnimation(name));
   characterFolder.add(settings, 'speed', 0, 1.5, 0.05).name('animation speed');
   characterFolder.add(settings, 'turn', -2, 2, 0.1).name('turn (rad/s)');
   const marginControl = characterFolder.add(settings, 'margin', 0.002, 0.03, 0.001).name('collision margin')
@@ -1074,7 +1117,7 @@ export async function run() {
   });
   const smoothControl = dressFolder.add(settings, 'smooth', [0, 1, 2]).name('smoothing levels').onChange(rebuild);
   // The preset on top: it only sets the two controls above.
-  dressFolder.add(settings, 'quality', Object.keys(QUALITY)).onChange((name: string) => {
+  const qualityControl = dressFolder.add(settings, 'quality', Object.keys(QUALITY)).onChange((name: string) => {
     settings.smooth = QUALITY[name].smooth;
     smoothControl.updateDisplay();
     if (settings.segments === QUALITY[name].segments) rebuild();
@@ -1082,14 +1125,15 @@ export async function run() {
   });
   dressFolder.add(settings, 'hem', 0.25, 0.95, 0.05).name('hem height (m)').onFinishChange(rebuild);
   dressFolder.add(settings, 'flare', 0, 0.8, 0.05).onFinishChange(rebuild);
-  dressFolder.addColor(dressMaterial, 'color');
+  const colorControl = dressFolder.addColor(dressMaterial, 'color');
   // One button turns the blade on and off. While it is on, dragging cuts and does not turn the
   // view (the wheel still zooms), and a note on screen says so.
   const hint = document.createElement('div');
-  hint.textContent = 'Cut mode is on: drag across the clothes to cut them. Press the button again to leave.';
-  hint.setAttribute('style', 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);padding:7px 14px;border-radius:6px;' +
-    'background:rgba(190,40,30,0.92);color:#fff;font:13px system-ui,sans-serif;pointer-events:none;display:none');
-  document.body.appendChild(hint);
+  hint.textContent = 'Cut mode: drag across the clothes to cut them.';
+  hint.className = 'hint';
+  hint.style.display = 'none';
+  stage.appendChild(hint);
+  let sync = () => {};
   settings.cut = () => {
     settings.blade = !settings.blade;
     controls.enableRotate = !settings.blade;
@@ -1108,11 +1152,13 @@ export async function run() {
     }
     playAnimation(settings.animation);
     gui.controllersRecursive().forEach((controller) => controller.updateDisplay());
+    sync();
   };
   let resume: { animation: string; turn: number } | null = null;
   const cutButton = dressFolder.add(settings, 'cut').name('cut the clothes');
-  dressFolder.add(settings, 'shirt').onChange(() => { fitMargin(); rebuild(); });
+  const shirtControl = dressFolder.add(settings, 'shirt').onChange(() => { fitMargin(); rebuild(); });
   dressFolder.addColor(shirtMaterial, 'color').name('shirt color');
+  const mirrorControl = dressFolder.add(settings, 'mirror').name('floor reflection').onChange(showMirror);
   const materialFolder = gui.addFolder('material');
   const applyMaterial = () => {
     if (cloth) Object.assign(cloth.material, materialSettings);
@@ -1124,7 +1170,7 @@ export async function run() {
   materialFolder.add(materialSettings, 'density', 0.05, 1, 0.05).onChange(applyMaterial);
   materialFolder.add(materialSettings, 'friction', 0, 1.5, 0.05).onChange(applyMaterial);
   const windFolder = gui.addFolder('wind');
-  windFolder.add(settings, 'windX', -10, 10, 0.5).name('x (m/s)');
+  const windControl = windFolder.add(settings, 'windX', -10, 10, 0.5).name('x (m/s)');
   windFolder.add(settings, 'windZ', -10, 10, 0.5).name('z (m/s)');
   windFolder.add(drape.params, 'windDrag', 0, 3, 0.05).name('air drag');
   const solverFolder = gui.addFolder('solver').close();
@@ -1139,15 +1185,102 @@ export async function run() {
   solverFolder.add(drape.params, 'velocitySmoothing', 0, 0.3, 0.005).name('velocity smoothing');
   gui.add(settings, 'paused');
   gui.add(settings, 'reset');
-  gui.add(settings, 'sheet').name('sheet demo');
+
+  /*
+   * The widget's own controls: the few choices that need no explaining. Each one drives the
+   * control of the same setting in the panel above, so the two cannot disagree.
+   */
+  const motions = ['idle', 'walk', 'run'].filter((name) => actions[name]);
+  const motion = choice('Motion', motions, settings.animation, (name) => animationControl.setValue(name));
+  const quality = choice('Quality', Object.keys(QUALITY), settings.quality, (name) => qualityControl.setValue(name));
+  const shirtSwitch = toggle('T-shirt', settings.shirt, (on) => shirtControl.setValue(on));
+  const wind = slider('Wind', 0, 8, settings.windX, (speed) => {
+    settings.windX = speed;
+    windControl.updateDisplay();
+  });
+  const mirrorSwitch = toggle('Reflection', settings.mirror, (on) => mirrorControl.setValue(on));
+  const COLORS = ['#c8423c', '#2f6f9f', '#3f8f5f', '#d9a441', '#3a3a44'];
+  const color = swatches('Dress', COLORS, COLORS[0], (picked) => {
+    dressMaterial.color.set(picked);
+    colorControl.updateDisplay();
+  });
+  const cutAction = action('Cut the clothes', () => settings.cut());
+  const pauseAction = action('Pause', () => {
+    settings.paused = !settings.paused;
+    gui.controllersRecursive().forEach((controller) => controller.updateDisplay());
+    sync();
+  });
+  const resetAction = action('Reset', () => settings.reset());
+  // Advanced: the full panel and the numbers.
+  const showAdvanced = (on: boolean) => {
+    gui.domElement.style.display = on ? '' : 'none';
+    stats.hidden = !on;
+  };
+  /*
+   * Zooming. The wheel over the widget scrolls the page until the scene has been pressed or
+   * dragged: someone scrolling past should not be caught in it. After that the wheel zooms until
+   * the pointer leaves. A pinch on a trackpad (a wheel event with ctrl held) and the two buttons
+   * always zoom; on a touch screen one finger turns the view and two fingers zoom and move it.
+   */
+  controls.minDistance = 1.2;
+  controls.maxDistance = 7;
+  let engaged = false;
+  stage.addEventListener('pointerdown', () => {
+    engaged = true;
+    guide.classList.add('seen');
+  });
+  stage.addEventListener('pointerleave', () => (engaged = false));
+  stage.addEventListener('wheel', (event) => (controls.enableZoom = engaged || event.ctrlKey), { capture: true });
+  const zoomBy = (factor: number) => {
+    const offset = camera.position.clone().sub(controls.target);
+    offset.setLength(THREE.MathUtils.clamp(offset.length() * factor, controls.minDistance, controls.maxDistance));
+    camera.position.copy(controls.target).add(offset);
+    controls.update();
+  };
+  // In a corner of the scene: a note that it is 3D and can be turned, and the zoom buttons.
+  const guide = document.createElement('div');
+  guide.className = 'guide';
+  guide.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.500v-9L12 3Zm0 0v9m0 0 8-4.500M12 12 4 7.500"/></svg>' +
+    '<span>Drag to rotate · scroll or pinch to zoom</span>';
+  const zoomButtons = document.createElement('div');
+  zoomButtons.className = 'zoom';
+  for (const [label, name, factor] of [['+', 'Zoom in', 0.8], ['−', 'Zoom out', 1.25]] as const) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.setAttribute('aria-label', name);
+    button.addEventListener('click', () => zoomBy(factor));
+    zoomButtons.appendChild(button);
+  }
+  stage.append(guide, zoomButtons);
+  const advancedSwitch = toggle('Advanced', query.has('advanced'), showAdvanced);
+  showAdvanced(query.has('advanced'));
+  sync = () => {
+    motion.set(settings.animation);
+    cutAction.set(settings.blade ? 'Stop cutting' : 'Cut the clothes');
+    cutAction.active(settings.blade);
+    pauseAction.set(settings.paused ? 'Play' : 'Pause');
+  };
+  const choices = document.createElement('div'), buttons = document.createElement('div');
+  choices.className = 'choices';
+  buttons.className = 'actions';
+  choices.append(motion.element, quality.element, color.element, wind.element, shirtSwitch.element, mirrorSwitch.element);
+  buttons.append(cutAction.element, pauseAction.element, resetAction.element, advancedSwitch.element);
+  ui.controls.append(choices, buttons);
 
   await rebuild();
+  status.textContent = drape.backend === 'webgpu' ? 'WebGPU' : 'CPU';
 
-  addEventListener('resize', () => {
-    camera.aspect = innerWidth / innerHeight;
+  new ResizeObserver(() => {
+    if (!stage.clientWidth || !stage.clientHeight) return;
+    camera.aspect = stage.clientWidth / stage.clientHeight;
     camera.updateProjectionMatrix();
-    renderer.setSize(innerWidth, innerHeight);
-  });
+    renderer.setSize(stage.clientWidth, stage.clientHeight);
+    mirror.getRenderTarget().setSize(mirrorSize()[0], mirrorSize()[1]);
+  }).observe(stage);
+  // Scrolled out of sight, the widget stops stepping: nobody is watching, and it keeps the GPU busy.
+  let inSight = true;
+  new IntersectionObserver((entries) => (inSight = entries[entries.length - 1].isIntersecting)).observe(stage);
 
   /** One display frame of simulation: pose the actor, move the pins, step, then show that pose. */
   const advance = () => {
@@ -1195,7 +1328,7 @@ export async function run() {
     if (behind > 3 * frame) schedule.origin = now - (schedule.simulated + 3 * frame) * 1000;
     return behind > -0.5 * frame;
   };
-  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !stepping;
+  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !stepping && inSight;
 
   // Frames drawn and cloth updates finished, counted over half a second.
   const fps = { drawn: 0, stepped: 0, since: performance.now(), display: 0, cloth: 0 };
@@ -1225,6 +1358,7 @@ export async function run() {
         `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
         `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time`;
+      status.textContent = `${drape.backend === 'webgpu' ? 'WebGPU' : 'CPU'} · ${fps.cloth.toFixed(0)} cloth updates/s`;
     }
     renderer.render(scene, camera);
   });
