@@ -47,6 +47,12 @@ export interface ClothOptions {
    * positions. This is how a cloth carries on after its mesh was changed (see `cutAlong`).
    */
   start?: { positions: ArrayLike<number>; velocities?: ArrayLike<number> };
+  /**
+   * This cloth's own collider contact radius, in place of `params.contactRadius`. Cloth settles
+   * about 0.9 of it away from a collider, so a larger value keeps a garment clear of another one
+   * worn under it (cloths added separately do not collide with each other).
+   */
+  contactRadius?: number;
 }
 
 export class SphereCollider {
@@ -187,6 +193,8 @@ function skinData(mesh: SkinnedMesh) {
 /** A Three.js mesh driven by the solver. Change `material` at any time; it is read every step. */
 export class DrapeCloth {
   material: Material;
+  /** Collider contact radius of this cloth alone; undefined uses `params.contactRadius`. */
+  contactRadius?: number;
   /** @internal */ pinsDirty = false;
   /** Per welded vertex, also the ones the solver does not see (see `solverIndex`). */
   private pinTargets: Float32Array;
@@ -446,6 +454,7 @@ export class Drape {
     const { start } = options;
     const cloth = new DrapeCloth(mesh, model, solver, vertexMap, start ? welded(start.positions) : rest,
       { ...DEFAULT_MATERIAL, ...options.material }, part.solverIndex, pinned);
+    cloth.contactRadius = options.contactRadius;
     if (start) cloth.reset(start.velocities && welded(start.velocities));
     this.cloths.push(cloth);
     return cloth;
@@ -613,7 +622,8 @@ export class Drape {
       for (let s = 0; s < substeps; s++) {
         for (const [c, cloth] of cloths.entries()) {
           if (pins[c]) cloth.solver.setPinTargets(pins[c]![s]);
-          await cloth.solver.step(params, cloth.material, colliders[s], frames?.[s]);
+          const own = cloth.contactRadius === undefined ? params : { ...params, contactRadius: cloth.contactRadius };
+          await cloth.solver.step(own, cloth.material, colliders[s], frames?.[s]);
         }
       }
       await Promise.all(cloths.map(async (cloth) => cloth.write(await cloth.solver.readPositions())));

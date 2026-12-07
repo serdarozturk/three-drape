@@ -27,7 +27,7 @@ interface BodySample {
   vertex: Uint32Array;
 }
 
-function sampleBody(meshes: THREE.SkinnedMesh[]): BodySample {
+function sampleBody(meshes: THREE.SkinnedMesh[], bones = TORSO): BodySample {
   const positions: number[] = [], owner: THREE.SkinnedMesh[] = [], vertex: number[] = [];
   const point = new THREE.Vector3();
   for (const mesh of meshes) {
@@ -35,7 +35,7 @@ function sampleBody(meshes: THREE.SkinnedMesh[]): BodySample {
     for (let i = 0; i < skinIndex.count; i++) {
       let best = 0;
       for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
-      if (!TORSO.test(mesh.skeleton.bones[skinIndex.getComponent(i, best)].name)) continue;
+      if (!bones.test(mesh.skeleton.bones[skinIndex.getComponent(i, best)].name)) continue;
       mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
       positions.push(point.x, point.y, point.z);
       owner.push(mesh);
@@ -131,27 +131,28 @@ function closeLoop(clip: THREE.AnimationClip, keys = 6) {
   }
 }
 
-interface DressShape { segments: number; hem: number; flare: number; ease: number }
+interface DressShape { segments: number; hem: number; flare: number; ease: number; neckline: number }
 
 /** A tube around the body from the neckline to the hem; rows above the waist are the bodice. */
 function buildDress(body: BodySample, shape: DressShape) {
-  const { segments, hem, flare, ease } = shape;
+  const { segments, hem, flare, ease, neckline } = shape;
+  const band = neckline < NECKLINE ? 0.003 : 0.008; // a waistband under a shirt lies closer to the body
   const spacing = (2 * Math.PI * 0.16) / segments; // about square cells at the waist
-  const rows = Math.max(4, Math.round((NECKLINE - hem) / spacing));
+  const rows = Math.max(4, Math.round((neckline - hem) / spacing));
   const positions = new Float32Array((rows + 1) * segments * 3);
   const pinned: number[] = [];
   const waist = bodyRing(body, WAIST, segments);
   for (let r = 0; r <= rows; r++) {
-    const height = NECKLINE + ((hem - NECKLINE) * r) / rows;
+    const height = neckline + ((hem - neckline) * r) / rows;
     const ring = bodyRing(body, height, segments);
     const bodice = height >= WAIST - 1e-6;
     for (let s = 0; s < segments; s++) {
       const angle = ((s + 0.5) / segments) * 2 * Math.PI;
-      let radius = ring.radius[s] + (bodice ? 0.008 : ease);
+      let radius = ring.radius[s] + (bodice ? band : ease);
       let cx = ring.cx, cz = ring.cz;
       if (!bodice) {
         // The skirt opens like a cone from the waist and never comes closer to the legs than `ease`.
-        const cone = waist.radius[s] + 0.008 + flare * (WAIST - height);
+        const cone = waist.radius[s] + band + flare * (WAIST - height);
         const ox = ring.cx + radius * Math.cos(angle) - waist.cx, oz = ring.cz + radius * Math.sin(angle) - waist.cz;
         radius = Math.max(cone, Math.hypot(ox, oz));
         cx = waist.cx; cz = waist.cz;
@@ -175,6 +176,97 @@ function buildDress(body: BodySample, shape: DressShape) {
   geometry.computeVertexNormals();
   return { geometry, pinned, rows };
 }
+
+/**
+ * A short-sleeved shirt made the way a real one is: a front and a back panel cut flat from the
+ * same T-shaped pattern (the body and both sleeves in one piece, for a figure with the arms out to
+ * the sides) and sewn together along the sides, under and over the sleeves and over the shoulders.
+ * The neck, the sleeve ends and the hem stay open.
+ *
+ * Sewing is sharing vertices: both panels are cut on the same grid, so their seam vertices coincide
+ * and each pair becomes one vertex. `rest` is the two flat panels lying on each other (1 mm apart
+ * away from the seams, so that only seam vertices are welded): that is the shape the cloth wants.
+ * `worn` is where it starts, wrapped around the body: the body part around an ellipse about the
+ * spine, the sleeves around a tube about the arm, the part above the arms over the shoulders. The
+ * solver takes it from there. `hung` are the shoulder seams' vertices next to the neck, for the
+ * caller to pin: left free, the shirt slid off a shoulder in some runs.
+ */
+function buildShirt(spacing: number, arm: THREE.Vector3, hem: number) {
+  const HALF = 0.22, RISE = 0.1, SLEEVE = 0.25, NECK = 0.075;
+  const armpit = arm.y - RISE, top = arm.y + RISE;
+  const nx = 2 * Math.round(SLEEVE / spacing), ny = Math.round((top - hem) / spacing);
+  const dx = (2 * SLEEVE) / nx, dy = (top - hem) / ny;
+  const inside = (i: number, j: number, neckDepth: number) => {
+    if (i < 0 || j < 0 || i >= nx || j >= ny) return false;
+    const x = -SLEEVE + (i + 0.5) * dx, y = hem + (j + 0.5) * dy;
+    if (Math.abs(x) > HALF && y < armpit) return false;
+    if (neckDepth === 0) return true;
+    // Only cells wholly inside the neckline are cut away, so that a coarse grid makes the opening
+    // smaller and not larger: through a larger one the shirt slid off the shoulders in the run.
+    for (const cx of [x - dx / 2, x + dx / 2]) {
+      for (const cy of [y - dy / 2, y + dy / 2]) if ((cx / NECK) ** 2 + ((top - cy) / neckDepth) ** 2 > 1) return true;
+    }
+    return false;
+  };
+  // A seam vertex lies on the outline of the T, but not on the hem or a sleeve end.
+  const seam = (i: number, j: number) => {
+    if (j === 0 || i === 0 || i === nx) return false;
+    const around = [inside(i - 1, j - 1, 0), inside(i, j - 1, 0), inside(i - 1, j, 0), inside(i, j, 0)];
+    return around.some((cell) => cell) && !around.every((cell) => cell);
+  };
+  const smooth = (from: number, to: number, value: number) => {
+    const t = Math.min(1, Math.max(0, (value - from) / (to - from)));
+    return t * t * (3 - 2 * t);
+  };
+  const radius = (2 * RISE) / Math.PI; // of the sleeve tube: half its circumference is the sleeve's height
+  const wear = (x: number, y: number, side: number) => {
+    const sleeve = smooth(0.15, 0.23, Math.abs(x)) * smooth(armpit - 0.06, armpit, y);
+    const around = Math.min(1, Math.max(-1, x / HALF)) * Math.PI / 2;
+    const over = y > arm.y ? Math.min(1, (y - arm.y) / RISE) * Math.PI / 2 : 0;
+    const body = [0.165 * Math.sin(around), y > arm.y ? arm.y + 0.055 * Math.sin(over) : y, side * 0.12 * Math.cos(around) * Math.cos(over)];
+    const turn = Math.min(1, Math.max(-1, (y - arm.y) / RISE)) * Math.PI / 2;
+    const tube = [x, arm.y + radius * Math.sin(turn), arm.z + side * radius * Math.cos(turn)];
+    return body.map((value, c) => value + sleeve * (tube[c] - value));
+  };
+  const rest: number[] = [], worn: number[] = [], index: number[] = [], hung: number[] = [];
+  const ids = [new Map<number, number>(), new Map<number, number>()];
+  const vertex = (panel: number, i: number, j: number) => {
+    const key = j * (nx + 1) + i, sewn = seam(i, j);
+    const own = ids[sewn ? 0 : panel];
+    let id = own.get(key);
+    if (id === undefined) {
+      id = rest.length / 3;
+      own.set(key, id);
+      const x = -SLEEVE + i * dx, y = hem + j * dy, side = panel ? -1 : 1;
+      rest.push(x, y, sewn ? 0 : side * 0.001);
+      worn.push(...wear(x, y, side));
+      if (sewn && j === ny && Math.abs(x) < 0.12) hung.push(id);
+    }
+    return id;
+  };
+  for (let panel = 0; panel < 2; panel++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        if (!inside(i, j, panel ? 0.035 : 0.075)) continue;
+        const a = vertex(panel, i, j), b = vertex(panel, i + 1, j), c = vertex(panel, i, j + 1), d = vertex(panel, i + 1, j + 1);
+        const quad = (i + j) % 2 ? [a, b, c, b, d, c] : [a, b, d, a, d, c];
+        // The back panel is seen from behind.
+        for (let k = 0; k < 6; k += 3) index.push(quad[k], quad[k + (panel ? 2 : 1)], quad[k + (panel ? 1 : 2)]);
+      }
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(rest, 3));
+  geometry.setIndex(index);
+  geometry.computeVertexNormals();
+  return { geometry, worn: Float32Array.from(worn), hung };
+}
+/**
+ * The shirt's own collider contact radius: it settles about 0.9 of it outside the collision margin,
+ * over the waistband. With 12 mm the cloth under the arm had no room between arm and ribs in the
+ * run, and the arms came out of the sleeves.
+ */
+const SHIRT_CONTACT = 0.004;
 
 /** Pinned dress vertices ride on the body: each copies the skin weights of the body vertex nearest to it. */
 class Attachment {
@@ -263,11 +355,12 @@ export async function run() {
         weights: new URL('/nedo-weights.bin', location.href),
         backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
         // Air drag matters here: without it a kicked hem flies up over the character's back.
-        // Cloth-cloth contact starts off (it is in the solver folder): it limits how far a vertex
+        // Cloth-cloth contact is off and has no switch here (`?contact=1` turns it on): it slows the
+        // dress down a lot, makes the skirt tremble, and it limits how far a vertex
         // may move in a substep, so a running knee gets ahead of the skirt and pokes through it.
         // 180 substeps a second is the default: the network was trained at 300, which costs 5 substeps
         // a display frame instead of 3 and looked the same here (see README, "Dress on a character").
-        params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: false },
+        params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: query.get('contact') === '1' },
       }),
       new GLTFLoader().loadAsync('/models/Xbot.glb'),
     ]);
@@ -329,6 +422,7 @@ export async function run() {
     reset: () => rebuild(),
     blade: false,
     cut: () => {},
+    shirt: query.get('shirt') === '1',
     sheet: () => { location.search = ''; },
   };
   let current = actions[settings.animation] ?? actions.idle;
@@ -487,6 +581,10 @@ export async function run() {
   let cloth: DrapeCloth | null = null;
   // What is drawn; the simulated mesh itself is hidden.
   let surface: SmoothSurface | null = null;
+  // The shirt: a second cloth over the dress. The two do not collide with each other; the shirt
+  // keeps clear of the bodice with a larger collider contact radius of its own.
+  const shirtMaterial = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85, side: THREE.DoubleSide });
+  let shirt: { cloth: DrapeCloth; surface: SmoothSurface; attachment: Attachment } | null = null;
 
   /*
    * Playback. A step that takes 20 ms does not fit the display's 16.7 ms, so finished steps reach
@@ -496,9 +594,9 @@ export async function run() {
    * runs at the pace the steps arrive at (real time, or slower when the solver is) and stays
    * about two steps behind the newest one, which costs some 35 ms of delay.
    */
-  interface Shot { time: number; cloth: Float32Array; pose: ReturnType<typeof pose>; heading: number }
+  interface Shot { time: number; cloth: Float32Array; shirt: Float32Array | null; pose: ReturnType<typeof pose>; heading: number }
   const BEHIND = 2; // steps
-  const playback = { shots: [] as Shot[], simulated: 0, shown: 0, pace: 1, arrivals: [] as number[], ahead: BEHIND, arrived: 0, drawn: 0, blend: new Float32Array(0), onScreen: null as Float32Array | null };
+  const playback = { shots: [] as Shot[], simulated: 0, shown: 0, pace: 1, arrivals: [] as number[], ahead: BEHIND, arrived: 0, drawn: 0, blend: new Float32Array(0), shirtBlend: new Float32Array(0), onScreen: null as Float32Array | null };
   const restartPlayback = () => {
     playback.shots.length = 0;
     playback.simulated = playback.shown = playback.arrived = playback.drawn = 0;
@@ -520,10 +618,16 @@ export async function run() {
     playback.arrived = now;
     playback.simulated += seconds;
     const positions = cloth!.mesh.geometry.getAttribute('position').array as Float32Array;
-    const reused = playback.shots.length >= 4 ? playback.shots.shift()!.cloth : null;
-    const copy = reused && reused.length === positions.length ? reused : new Float32Array(positions.length);
+    const old = playback.shots.length >= 4 ? playback.shots.shift()! : null;
+    const copy = old && old.cloth.length === positions.length ? old.cloth : new Float32Array(positions.length);
     copy.set(positions);
-    playback.shots.push({ time: playback.simulated, cloth: copy, pose: snapshot, heading });
+    let worn: Float32Array | null = null;
+    if (shirt) {
+      const from = shirt.cloth.mesh.geometry.getAttribute('position').array as Float32Array;
+      worn = old?.shirt && old.shirt.length === from.length ? old.shirt : new Float32Array(from.length);
+      worn.set(from);
+    }
+    playback.shots.push({ time: playback.simulated, cloth: copy, shirt: worn, pose: snapshot, heading });
   };
   /** Draw the dress and the body as they were at the playback clock. */
   const present = (now: number) => {
@@ -548,6 +652,7 @@ export async function run() {
     if (t >= 1 || a.cloth.length !== b.cloth.length) {
       playback.onScreen = b.cloth;
       surface.update(b.cloth);
+      if (shirt && b.shirt) shirt.surface.update(b.shirt);
       show(b.pose);
       shown.rotation.y = b.heading;
       return;
@@ -557,6 +662,12 @@ export async function run() {
     for (let i = 0; i < blend.length; i++) blend[i] = a.cloth[i] + t * (b.cloth[i] - a.cloth[i]);
     playback.onScreen = blend;
     surface.update(blend);
+    if (shirt && a.shirt && b.shirt && a.shirt.length === b.shirt.length) {
+      if (playback.shirtBlend.length !== b.shirt.length) playback.shirtBlend = new Float32Array(b.shirt.length);
+      const worn = playback.shirtBlend;
+      for (let i = 0; i < worn.length; i++) worn[i] = a.shirt[i] + t * (b.shirt[i] - a.shirt[i]);
+      shirt.surface.update(worn);
+    }
     for (let i = 0; i < shownBones.length; i++) {
       shownBones[i].position.lerpVectors(a.pose[i].p, b.pose[i].p, t);
       shownBones[i].quaternion.slerpQuaternions(a.pose[i].q, b.pose[i].q, t);
@@ -564,6 +675,33 @@ export async function run() {
     shown.rotation.y = a.heading + t * (b.heading - a.heading);
   };
   let attachment: Attachment | null = null;
+  /**
+   * Under a shirt the upper arms are kept a little away from the ribs. Where an arm lies against the
+   * body the cloth between them belongs inside neither and came out on the far side of the arm:
+   * within a second of the run both arms were outside their sleeves. Call after the mixer.
+   */
+  const ARM_OPEN = Number(query.get('open') ?? 0.3); // radians between the upper arm and straight down, seen from the front
+  const armBones = ['Left', 'Right'].map((name) => ({
+    arm: bonesNamed(new RegExp(`${name}Arm$`)), elbow: bonesNamed(new RegExp(`${name}ForeArm$`)),
+  }));
+  const clearArms = () => {
+    if (!settings.shirt || building) return;
+    actor.updateMatrixWorld(true);
+    const from = new THREE.Vector3(), upper = new THREE.Vector3(), side = new THREE.Vector3(), axis = new THREE.Vector3();
+    const spin = new THREE.Quaternion(), parent = new THREE.Quaternion();
+    armBones.forEach(({ arm, elbow }, n) => {
+      if (!arm || !elbow) return;
+      arm.getWorldPosition(from);
+      upper.subVectors(elbow.getWorldPosition(upper), from);
+      // The character's own sideways direction, pointing away from the body on this side.
+      side.set(n ? -1 : 1, 0, 0).applyQuaternion(actor.quaternion);
+      const open = Math.asin(THREE.MathUtils.clamp(upper.dot(side) / upper.length(), -1, 1));
+      if (open >= ARM_OPEN || upper.y > 0) return; // open enough already, or raised
+      spin.setFromAxisAngle(axis.crossVectors(upper, side).normalize(), ARM_OPEN - open);
+      arm.parent!.getWorldQuaternion(parent);
+      arm.quaternion.premultiply(parent).premultiply(spin).premultiply(parent.invert());
+    });
+  };
   let building = false;
   let stepping = false;
 
@@ -796,6 +934,13 @@ export async function run() {
       surface?.dispose();
       surface = null;
     }
+    if (shirt) {
+      drape.removeCloth(shirt.cloth);
+      scene.remove(shirt.cloth.mesh);
+      shirt.cloth.mesh.geometry.dispose();
+      shirt.surface.dispose();
+      shirt = null;
+    }
     // The dress is cut with the arms out to the sides and the arms then come down onto it. Cut in
     // the standing pose, the skirt would be built around the hands hanging at the hips, and a hand
     // that starts inside the skirt stays there and drags it along.
@@ -809,7 +954,12 @@ export async function run() {
     drape.placeColliders();
     show(pose());
     const body = sampleBody(skinned(actor));
-    const { geometry, pinned, rows } = buildDress(body, { segments: settings.segments, hem: settings.hem, flare: settings.flare, ease: 0.015 });
+    const { geometry, pinned, rows } = buildDress(body, {
+      segments: settings.segments, hem: settings.hem, flare: settings.flare, ease: 0.015,
+      // Under a shirt only a waistband is left of the bodice: pinned to the body it does not move
+      // as the shirt does, and showed through the shirt's back in the run.
+      neckline: settings.shirt ? WAIST + 0.04 : NECKLINE,
+    });
     dress = {
       rest: Float32Array.from(geometry.getAttribute('position').array), faces: Uint32Array.from(geometry.getIndex()!.array),
       pinned, segments: settings.segments, rows,
@@ -824,6 +974,32 @@ export async function run() {
       surface = new SmoothSurface(mesh, settings.smooth);
       mesh.visible = false;
       scene.add(surface.mesh);
+      if (settings.shirt) {
+        const arm = new THREE.Vector3();
+        actor.traverse((object) => { if (/LeftArm$/.test(object.name)) object.getWorldPosition(arm); });
+        // The same grid at every quality: on a coarser one (3 cm and up) a shoulder slipped between
+        // the vertices and out through the neck in the run.
+        const cut = buildShirt(0.0215, arm, WAIST);
+        const worn = new THREE.Mesh(cut.geometry, shirtMaterial);
+        worn.castShadow = worn.receiveShadow = true;
+        worn.frustumCulled = false;
+        worn.visible = false;
+        scene.add(worn);
+        // The shoulder seams next to the neck rest on the shoulders and ride on the body from there.
+        // (Not the neck: found within reach of a seam's end, it lifted the collar's corners up onto it.)
+        const upper = sampleBody(skinned(actor), /(Spine1|Spine2|LeftShoulder|RightShoulder)$/);
+        for (const v of cut.hung) {
+          let highest = -Infinity;
+          for (let i = 0; i < upper.positions.length; i += 3) {
+            if (Math.hypot(upper.positions[i] - cut.worn[3 * v], upper.positions[i + 2] - cut.worn[3 * v + 2]) < 0.025) highest = Math.max(highest, upper.positions[i + 1]);
+          }
+          if (highest > 0) cut.worn[3 * v + 1] = Math.min(highest, arm.y + 0.06) + 0.012;
+        }
+        const shirtCloth = await drape.addCloth(worn, { pin: cut.hung, material: materialSettings, contactRadius: SHIRT_CONTACT, start: { positions: cut.worn } });
+        const shirtSurface = new SmoothSurface(worn, settings.smooth);
+        scene.add(shirtSurface.mesh);
+        shirt = { cloth: shirtCloth, surface: shirtSurface, attachment: new Attachment(cut.hung, cut.worn, upper) };
+      }
       restartPlayback();
     } catch (error) {
       stats.textContent = String(error);
@@ -843,7 +1019,8 @@ export async function run() {
     .onChange((margin: number) => colliders.forEach((collider) => (collider.margin = margin)));
   // Only cloth vertices collide, so a cloth triangle cuts across a knee by about d^2 / (8 R) for
   // edges of length d on a curve of radius R: a coarser dress needs a larger margin to hide that.
-  const fitMargin = () => marginControl.setValue(Math.min(0.03, Math.max(0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3))));
+  // Under a shirt at least 12 mm: with 6 the arms came out of their sleeves in a long run.
+  const fitMargin = () => marginControl.setValue(Math.min(0.03, Math.max(settings.shirt ? 0.012 : 0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3))));
   fitMargin();
   const dressFolder = gui.addFolder('dress');
   const segmentsControl = dressFolder.add(settings, 'segments', [32, 40, 56, 72, 96]).name('resolution').onChange(() => {
@@ -877,8 +1054,13 @@ export async function run() {
     cutButton.name(settings.blade ? 'stop cutting' : 'cut the dress');
   };
   const cutButton = dressFolder.add(settings, 'cut').name('cut the dress');
+  dressFolder.add(settings, 'shirt').onChange(() => { fitMargin(); rebuild(); });
+  dressFolder.addColor(shirtMaterial, 'color').name('shirt color');
   const materialFolder = gui.addFolder('material');
-  const applyMaterial = () => cloth && Object.assign(cloth.material, materialSettings);
+  const applyMaterial = () => {
+    if (cloth) Object.assign(cloth.material, materialSettings);
+    if (shirt) Object.assign(shirt.cloth.material, materialSettings);
+  };
   materialFolder.add(materialSettings, 'stretchStiffness', 1, 100, 1).name('stretch').onChange(applyMaterial);
   materialFolder.add(materialSettings, 'areaStiffness', 1, 100, 1).name('area').onChange(applyMaterial);
   materialFolder.add(materialSettings, 'bendStiffness', 0, 0.02, 0.0005).name('bend').onChange(applyMaterial);
@@ -898,7 +1080,6 @@ export async function run() {
   solverFolder.add(settings, 'blend').name('smooth playback');
   solverFolder.add(drape.params, 'damping', 0, 5, 0.1);
   solverFolder.add(drape.params, 'velocitySmoothing', 0, 0.3, 0.005).name('velocity smoothing');
-  solverFolder.add(drape.params, 'selfContact').name('cloth-cloth contact');
   gui.add(settings, 'paused');
   gui.add(settings, 'reset');
   gui.add(settings, 'sheet').name('sheet demo');
@@ -917,8 +1098,10 @@ export async function run() {
     mixer.update(frame * settings.speed);
     actor.rotation.y += settings.turn * frame;
     clearHands();
+    clearArms();
     actor.updateMatrixWorld(true);
     attachment!.apply(cloth!);
+    shirt?.attachment.apply(shirt.cloth);
     const snapshot = pose(), heading = actor.rotation.y;
     drape.params.wind = [settings.windX, 0, settings.windZ];
     stepping = true;
@@ -981,10 +1164,10 @@ export async function run() {
       stats.textContent =
         `backend   ${drape.backend} ${drape.backend === 'webgpu' ? drape.precision : ''}\n` +
         `dress     ${cloth.vertexCount} vertices simulated${surface ? `, ${surface.mesh.geometry.getAttribute('position').count} drawn` : ''}\n` +
+        (shirt ? `shirt     ${shirt.cloth.vertexCount} vertices simulated\n` : '') +
         `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
-        `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time\n` +
-        `contacts  ${drape.params.selfContact ? `${cloth.solver.contacts.count} pairs` : 'off'}`;
+        `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time`;
     }
     renderer.render(scene, camera);
   });
@@ -1018,5 +1201,5 @@ export async function run() {
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, playback, settings, actions, advance, playAnimation, bench, slash, bladePath, cutDress, camera });
+  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, bladePath, cutDress, camera });
 }

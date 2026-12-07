@@ -133,6 +133,8 @@ against finite differences, and a drape test.
   velocities. The copies have to be moved a little off their originals first, or they are welded
   together again (`cutDress` in `demo/character.ts` does all of this). The cut follows the mesh's
   edges; triangles are not split.
+- `addCloth(mesh, { contactRadius })` (or `cloth.contactRadius`) gives one cloth its own collider
+  contact radius in place of `params.contactRadius`, to keep a garment clear of one worn under it.
 - `new SmoothSurface(cloth.mesh, levels)` makes a finer mesh to draw in place of a cloth (Loop
   subdivision, four triangles out of one per level): hide the cloth's own mesh, add
   `surface.mesh` to the scene and call `surface.update()` after every step. The solver's cost
@@ -355,12 +357,28 @@ left 1.5) off its first, so the hands jumped a few centimetres every 0.7 s when 
 over. `closeLoop` in `demo/character.ts` spreads that difference over each clip's last six keys;
 all five clips now close to within 0.04 degrees.
 
+`shirt` (off by default, `?shirt=1`) is an experiment in making a garment the way a real one is
+made (`buildShirt`): a front and a back panel are cut flat from one T-shaped pattern, for a figure
+with the arms out to the sides, and sewn along the sides, the sleeves and the shoulders. Sewing is
+sharing vertices: both panels are cut on the same grid, so the seam vertices of the two coincide.
+The flat panels are the cloth's rest shape; it starts wrapped around the body
+(`addCloth(mesh, { start })`) and the solver lets it settle as the arms come down. Under the shirt
+the dress keeps only a waistband of its bodice. The shirt settles and holds standing and walking.
+It does not hold in the run: within some seconds an arm or a shoulder comes out through a sleeve or
+the neck, differently from one try to the next. Cloth caught between the upper arm and the ribs
+has no side to go to, and only cloth vertices collide with the body. What was tried: a smaller
+neck, shorter sleeves, pinning the shoulder seams next to the neck (kept), holding the upper arms
+17 degrees off the ribs (kept), a 12 mm collision margin (kept), a 4 instead of 12 mm contact
+radius (kept). On a grid coarser than 2.2 cm it failed sooner, so the shirt has the same grid at
+every quality (950 vertices; the frame went from 16 to 21 ms at `high`).
+
 `cut the dress` turns cut mode on, and a note on screen says so; pressing the button again leaves
 it. In cut mode, dragging across the dress cuts it where the stroke passed (the camera
 stops turning meanwhile): the stroke is cast onto the drawn surface, snapped to the nearest cloth
 vertices and joined along mesh edges, so the cut is a staircase at the scale of one triangle, and
 only the side facing the camera is cut. The bodice cannot be cut. `reset` brings back the whole
-dress. Cloth-cloth contact is off in this demo, so the cut edges and loose
+dress. Cloth-cloth contact is off in this demo and has no switch in its panel (`?contact=1` turns
+it on: it slows the dress down a lot and makes the skirt tremble), so the cut edges and loose
 strips pass through each other and through the rest of the skirt.
 
 `quality` sets the two controls below it: `low` simulates 32 segments around the waist and draws
