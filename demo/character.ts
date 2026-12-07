@@ -385,6 +385,30 @@ export async function run(ui: Widget) {
   };
   showMirror(query.get('mirror') !== '0');
 
+  // In the middle of the scene while there is nothing new to see: loading at first, later while the
+  // picture is held for new clothes, with a word that these come without the cuts made in the old
+  // ones. That word stays up a little longer.
+  const notice = document.createElement('div');
+  notice.className = 'notice busy';
+  notice.setAttribute('role', 'status');
+  const noticeTitle = document.createElement('strong'), noticeNote = document.createElement('span');
+  notice.append(noticeTitle, noticeNote);
+  stage.appendChild(notice);
+  const CUTS_NOTE = 2000; // ms
+  let noticeTimer = 0, cutsLost = false, loaded = false;
+  noticeTitle.textContent = 'Loading…';
+  function showNotice(dressing: boolean): void {
+    clearTimeout(noticeTimer);
+    notice.classList.toggle('busy', dressing);
+    if (loaded) noticeTitle.textContent = dressing ? 'Dressing…' : 'New clothes';
+    if (!dressing) loaded = true;
+    noticeNote.textContent = cutsLost ? 'Your cuts were reset.' : '';
+    notice.hidden = !dressing && !cutsLost;
+    if (!dressing && cutsLost) {
+      cutsLost = false;
+      noticeTimer = window.setTimeout(() => (notice.hidden = true), CUTS_NOTE);
+    }
+  }
   status.textContent = 'Loading';
   let drape: Drape;
   let gltf: Awaited<ReturnType<GLTFLoader['loadAsync']>>;
@@ -405,6 +429,7 @@ export async function run(ui: Widget) {
     ]);
   } catch (error) {
     status.textContent = 'Could not start';
+    notice.hidden = true;
     stats.hidden = false;
     stats.textContent = String(error);
     return;
@@ -1104,27 +1129,6 @@ export async function run(ui: Widget) {
   // setting would be lost): they are made once more when this round is done.
   let rebuildAgain = false, settling = false, frozen = false;
   const SETTLE = 0.3; // seconds the cloth is given after the arms are down
-  // In the middle of the scene while the picture is held: what is going on, and that new clothes
-  // come without the cuts made in the old ones. The second part stays up a little longer.
-  const notice = document.createElement('div');
-  notice.className = 'notice';
-  notice.setAttribute('role', 'status');
-  notice.hidden = true;
-  const noticeTitle = document.createElement('strong'), noticeNote = document.createElement('span');
-  notice.append(noticeTitle, noticeNote);
-  stage.appendChild(notice);
-  const CUTS_NOTE = 2000; // ms
-  let noticeTimer = 0, cutsLost = false;
-  function showNotice(dressing: boolean): void {
-    clearTimeout(noticeTimer);
-    noticeTitle.textContent = dressing ? 'Dressing…' : 'New clothes';
-    noticeNote.textContent = cutsLost ? 'Your cuts were reset.' : '';
-    notice.hidden = !dressing && !cutsLost;
-    if (!dressing && cutsLost) {
-      cutsLost = false;
-      noticeTimer = window.setTimeout(() => (notice.hidden = true), CUTS_NOTE);
-    }
-  }
   async function rebuild(): Promise<void> {
     if (building || settling) {
       rebuildAgain = true;
