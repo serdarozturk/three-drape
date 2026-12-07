@@ -443,6 +443,92 @@ export async function run(ui: Widget) {
   const clips = gltf.animations.filter((clip) => clip.duration > 0.5); // the rest are single poses
   clips.forEach(closeLoop);
   const actions = Object.fromEntries(clips.map((clip) => [clip.name, mixer.clipAction(clip)]));
+  /*
+   * Dances: Mixamo clips, each fetched when it is first picked, as `.dance` files (the motion
+   * alone, made from the FBX by tools/convert_dance.ts). The bones have the same names as this
+   * model's but not the same axes (a thigh at rest is turned half a turn about its own length
+   * there and not here), so a clip cannot be played as it is. It is carried over bone by bone:
+   * how far a bone is turned from its T pose, measured in the world, is the same in both
+   * skeletons, and each key is rewritten as the local rotation that gives this model's bone that turn.
+   */
+  const restLocal = new Map(actorBones.map((bone, index) => [bone.name, armsOut[index].q]));
+  /** A `.dance` file (see tools/convert_dance.ts): the hips' positions and every bone's rotations, 30 keys a second. */
+  const readDance = (file: ArrayBuffer) => {
+    const length = new DataView(file).getUint32(0, true);
+    const header = JSON.parse(new TextDecoder().decode(new Uint8Array(file, 4, length))) as {
+      duration: number; keys: number; root: number[]; hips: string; bones: { name: string; rest: number[]; keys: number }[];
+    };
+    let offset = 4 + length;
+    const positions = new Float32Array(file.slice(offset, offset + 12 * header.keys));
+    offset += 12 * header.keys;
+    const bones = new Map(header.bones.map((bone) => {
+      const turns = new Int16Array(file.slice(offset, offset + 8 * bone.keys));
+      offset += 8 * bone.keys;
+      return [bone.name, { rest: new THREE.Quaternion().fromArray(bone.rest), turns, keys: bone.keys }];
+    }));
+    return { ...header, positions, bones };
+  };
+  const retarget = (name: string, dance: ReturnType<typeof readDance>) => {
+    const { keys } = dance;
+    const times = Float32Array.from({ length: keys }, (_, k) => (dance.duration * k) / (keys - 1));
+    const hips = actorBones.find((bone) => bone.name === dance.hips)!;
+    // Rest rotations in the world, theirs and ours, for every bone both skeletons have.
+    const order: { name: string; parent: number; theirs: { rest: THREE.Quaternion; turns: Int16Array; keys: number }; theirRest: THREE.Quaternion; ourRest: THREE.Quaternion; out: Float32Array }[] = [];
+    const theirRoot = new THREE.Quaternion().fromArray(dance.root);
+    const walk = (bone: THREE.Object3D, parent: number) => {
+      const theirs = dance.bones.get(bone.name);
+      if (!theirs) return;
+      const above = parent < 0 ? null : order[parent];
+      order.push({
+        name: bone.name, parent, theirs,
+        theirRest: (above ? above.theirRest.clone() : theirRoot.clone()).multiply(theirs.rest),
+        ourRest: (above ? above.ourRest.clone() : new THREE.Quaternion()).multiply(restLocal.get(bone.name)!),
+        out: new Float32Array(4 * keys),
+      });
+      const index = order.length - 1;
+      for (const child of bone.children) if ((child as THREE.Bone).isBone) walk(child, index);
+    };
+    walk(hips, -1);
+    const theirWorld = order.map(() => new THREE.Quaternion()), ourWorld = order.map(() => new THREE.Quaternion());
+    const local = new THREE.Quaternion(), inverse = new THREE.Quaternion();
+    for (let k = 0; k < keys; k++) {
+      order.forEach((bone, index) => {
+        const at = 4 * Math.min(k, bone.theirs.keys - 1), packed = bone.theirs.turns; // a bone that does not turn has one key
+        local.set(packed[at], packed[at + 1], packed[at + 2], packed[at + 3]).normalize();
+        theirWorld[index].copy(bone.parent < 0 ? theirRoot : theirWorld[bone.parent]).multiply(local);
+        ourWorld[index].copy(theirWorld[index]).multiply(inverse.copy(bone.theirRest).invert()).multiply(bone.ourRest);
+        if (bone.parent < 0) local.copy(ourWorld[index]);
+        else local.copy(inverse.copy(ourWorld[bone.parent]).invert()).multiply(ourWorld[index]);
+        local.normalize().toArray(bone.out, 4 * k);
+      });
+    }
+    const tracks: THREE.KeyframeTrack[] = order.map((bone) => new THREE.QuaternionKeyframeTrack(`${bone.name}.quaternion`, times, bone.out));
+    // The hips also move. Both files count in centimetres under the hips, so only their parent's turn applies.
+    const point = new THREE.Vector3(), values = new Float32Array(3 * keys);
+    for (let k = 0; k < keys; k++) point.fromArray(dance.positions, 3 * k).applyQuaternion(theirRoot).toArray(values, 3 * k);
+    tracks.push(new THREE.VectorKeyframeTrack(`${hips.name}.position`, times, values));
+    return new THREE.AnimationClip(name, dance.duration, tracks);
+  };
+  const loadDance = async (name: string) => {
+    if (actions[name]) return actions[name].getClip();
+    const response = await fetch(`${assets}models/dances/${name}.dance`);
+    if (!response.ok) throw new Error(`${name}.dance: ${response.status}`);
+    const clip = retarget(name, readDance(await response.arrayBuffer()));
+    // A dance that ends somewhere else than it starts (the samba travels 3.9 m) would jump back
+    // when it repeats: the hips' travel over the clip is taken out evenly, so it ends where it began.
+    const hips = clip.tracks.find((track) => /Hips\.position$/.test(track.name));
+    if (hips) {
+      const values = hips.values, last = values.length - 3, end = hips.times[hips.times.length - 1];
+      const drift = [values[last] - values[0], values[last + 2] - values[2]];
+      hips.times.forEach((time, k) => {
+        values[3 * k] -= (drift[0] * time) / end;
+        values[3 * k + 2] -= (drift[1] * time) / end;
+      });
+    }
+    closeLoop(clip);
+    actions[name] = mixer.clipAction(clip);
+    return clip;
+  };
   const settings = {
     animation: query.get('animation') ?? 'idle',
     speed: 1,
@@ -729,19 +815,28 @@ export async function run(ui: Widget) {
   const armBones = ['Left', 'Right'].map((name) => ({
     arm: bonesNamed(new RegExp(`${name}Arm$`)), elbow: bonesNamed(new RegExp(`${name}ForeArm$`)),
   }));
+  const torso = { hips: bonesNamed(/Hips$/), neck: bonesNamed(/Neck$/) };
   const clearArms = () => {
     if (!settings.shirt || building) return;
     actor.updateMatrixWorld(true);
     const from = new THREE.Vector3(), upper = new THREE.Vector3(), side = new THREE.Vector3(), axis = new THREE.Vector3();
     const spin = new THREE.Quaternion(), parent = new THREE.Quaternion();
-    armBones.forEach(({ arm, elbow }, n) => {
+    // Up and sideways are the torso's own, from hips to neck and out to the shoulder: in a dance the
+    // body turns and leans, and the world's up and the character's heading are not the torso's.
+    // (Measured against the heading, an arm jumped by up to a quarter turn in one frame when the
+    // dancer turned around, and the hand went through the skirt.)
+    const low = new THREE.Vector3(), up = new THREE.Vector3();
+    if (!torso.hips || !torso.neck) return;
+    torso.hips.getWorldPosition(low);
+    up.subVectors(torso.neck.getWorldPosition(up), low).normalize();
+    armBones.forEach(({ arm, elbow }) => {
       if (!arm || !elbow) return;
       arm.getWorldPosition(from);
       upper.subVectors(elbow.getWorldPosition(upper), from);
-      // The character's own sideways direction, pointing away from the body on this side.
-      side.set(n ? -1 : 1, 0, 0).applyQuaternion(actor.quaternion);
+      side.subVectors(from, low);
+      side.addScaledVector(up, -side.dot(up)).normalize();
       const open = Math.asin(THREE.MathUtils.clamp(upper.dot(side) / upper.length(), -1, 1));
-      if (open >= ARM_OPEN || upper.y > 0) return; // open enough already, or raised
+      if (open >= ARM_OPEN || upper.dot(up) > 0) return; // open enough already, or raised
       spin.setFromAxisAngle(axis.crossVectors(upper, side).normalize(), ARM_OPEN - open);
       arm.parent!.getWorldQuaternion(parent);
       arm.quaternion.premultiply(parent).premultiply(spin).premultiply(parent.invert());
@@ -1099,7 +1194,10 @@ export async function run(ui: Widget) {
   // Every setting, for those who want them: shown by the widget's `advanced` switch.
   const gui = new GUI({ title: 'Advanced', container: stage });
   const characterFolder = gui.addFolder('character');
-  const animationControl = characterFolder.add(settings, 'animation', Object.keys(actions)).onChange((name: string) => playAnimation(name));
+  const DANCES = ['twist', 'salsa', 'samba', 'freestyle', 'spin'];
+  // Into and out of a dance the poses are further apart than between walking and running.
+  const animate = (name: string) => playAnimation(name, DANCES.includes(name) || DANCES.includes(settings.animation) ? 0.6 : 0.35);
+  let animationControl = characterFolder.add(settings, 'animation', Object.keys(actions)).onChange(animate);
   characterFolder.add(settings, 'speed', 0, 1.5, 0.05).name('animation speed');
   characterFolder.add(settings, 'turn', -2, 2, 0.1).name('turn (rad/s)');
   const marginControl = characterFolder.add(settings, 'margin', 0.002, 0.03, 0.001).name('collision margin')
@@ -1191,7 +1289,19 @@ export async function run(ui: Widget) {
    * control of the same setting in the panel above, so the two cannot disagree.
    */
   const motions = ['idle', 'walk', 'run'].filter((name) => actions[name]);
-  const motion = choice('Motion', motions, settings.animation, (name) => animationControl.setValue(name));
+  const pick = async (name: string) => {
+    if (!actions[name]) {
+      await loadDance(name);
+      animationControl.destroy(); // the list has grown
+      animationControl = characterFolder.add(settings, 'animation', Object.keys(actions)).onChange(animate);
+    }
+    animate(name); // before the setting changes: the fade depends on what is playing now
+    settings.animation = name;
+    animationControl.updateDisplay();
+    sync();
+  };
+  const motion = choice('Motion', motions, settings.animation, pick);
+  const dance = choice('Dance', DANCES, settings.animation, pick);
   const quality = choice('Quality', Object.keys(QUALITY), settings.quality, (name) => qualityControl.setValue(name));
   const shirtSwitch = toggle('T-shirt', settings.shirt, (on) => shirtControl.setValue(on));
   const wind = slider('Wind', 0, 8, settings.windX, (speed) => {
@@ -1257,6 +1367,7 @@ export async function run(ui: Widget) {
   showAdvanced(query.has('advanced'));
   sync = () => {
     motion.set(settings.animation);
+    dance.set(settings.animation);
     cutAction.set(settings.blade ? 'Stop cutting' : 'Cut the clothes');
     cutAction.active(settings.blade);
     pauseAction.set(settings.paused ? 'Play' : 'Pause');
@@ -1264,7 +1375,7 @@ export async function run(ui: Widget) {
   const choices = document.createElement('div'), buttons = document.createElement('div');
   choices.className = 'choices';
   buttons.className = 'actions';
-  choices.append(motion.element, quality.element, color.element, wind.element, shirtSwitch.element, mirrorSwitch.element);
+  choices.append(motion.element, dance.element, quality.element, color.element, shirtSwitch.element, wind.element, mirrorSwitch.element);
   buttons.append(cutAction.element, pauseAction.element, resetAction.element, advancedSwitch.element);
   ui.controls.append(choices, buttons);
 
@@ -1392,5 +1503,5 @@ export async function run(ui: Widget) {
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, bladePath, cutDress, camera });
+  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, loadDance, actor, bladePath, cutDress, camera });
 }

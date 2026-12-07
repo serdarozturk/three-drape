@@ -46,7 +46,7 @@ npm run dev
 
 Open the printed URL. The page is the showcase (`index.html`, `demo/page.css`): the dress on an
 animated, rigged character runs in a widget on it (see "Dress on a character"), with a handful of
-controls (motion, quality, dress colour, wind, T-shirt, floor reflection, cut, pause, reset).
+controls (motion, dance, quality, dress colour, wind, T-shirt, floor reflection, cut, pause, reset).
 The floor is a dimmed mirror: the scene is drawn a second time for it at half the resolution,
 which did not change the frame time here (16.4 ms at `high`, walking, with and without it). Its `Advanced` switch
 (or `/?advanced`) shows every setting and the timings. Two more scenes take the whole window and
@@ -404,6 +404,31 @@ only the side facing the camera is cut. The bodice cannot be cut. `reset` brings
 dress. Cloth-cloth contact is off in this demo and has no switch in its panel (`?contact=1` turns
 it on: it slows the dress down a lot and makes the skirt tremble), so the cut edges and loose
 strips pass through each other and through the rest of the skirt.
+
+`Dance` plays one of five Mixamo dance clips (`public/models/dances/*.dance`, fetched when first
+picked). A `.dance` file holds the motion alone: `npx tsx tools/convert_dance.ts in.fbx out.dance`
+reads a Mixamo FBX (downloaded without skin, no keyframe reduction) and writes the hips'
+positions and every bone's rotations at 30 keys a second, rotations as 16-bit numbers (off by at
+most 0.003 degrees). The five clips went from 5.8 MB to 0.72 MB; the FBX files are not in the
+repository. Their bones have this model's names but other axes, so each clip is carried over bone by
+bone (`retarget` in `demo/character.ts`): a bone's turn from its T pose, measured in the world, is
+the same in both skeletons. A clip that travels has the travel taken out so that it repeats in
+place. The tracks of a clip do not share their key times (in three of the five the hips' rotation
+has more keys than the other bones), so every track is read at the same instants, 30 a second;
+matching keys by their number let the body fall behind the hips, which showed as feet sinking into
+the floor. After that the lowest a toe gets in any of the five is 0.1 cm under the floor.
+
+Played for up to 8.7 s at `medium`, the dress alone held in all five: its longest edge was 7 to
+11 cm (walking 7), in the floor spin 15, and a step cost the same as walking (16 ms): how busy a
+dance is does not change the cost.
+
+With the shirt on, salsa, freestyle and the floor spin at first tore the skirt about as well
+(edges of 30 to 51 cm). The shirt was not the cause: with it on, the upper arms are held a little
+off the ribs (see below), and that was measured against the character's heading and the world's
+up. A dancer who turns around or leans has neither, and an arm jumped by up to a quarter turn in
+one frame and went through the skirt. Measured in the torso's own frame (hips to neck, and out to
+the shoulder), all five hold with the shirt on: dress 7 to 11 cm, shirt 7 to 10 cm against 3 at
+rest (in freestyle over 8 cm for a second in all), about what running gives (8 and 9).
 
 `quality` (the widget's Low / Medium / High, `medium` when the page opens) sets the resolution
 and the smoothing level: `low` simulates 32 segments around the waist and draws
