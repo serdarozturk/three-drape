@@ -372,9 +372,10 @@ neck, shorter sleeves, pinning the shoulder seams next to the neck (kept), holdi
 radius (kept). On a grid coarser than 2.2 cm it failed sooner, so the shirt has the same grid at
 every quality (950 vertices; the frame went from 16 to 21 ms at `high`).
 
-`cut the dress` turns cut mode on, and a note on screen says so; pressing the button again leaves
-it. In cut mode, dragging across the dress cuts it where the stroke passed (the camera
-stops turning meanwhile): the stroke is cast onto the drawn surface, snapped to the nearest cloth
+`cut the clothes` turns cut mode on, and a note on screen says so; pressing the button again
+leaves it. In cut mode the character stands still (it takes up its animation again afterwards), and
+dragging across the dress or the shirt cuts each where the stroke lay on it (the camera stops
+turning meanwhile): the stroke is cast onto the drawn surface, snapped to the nearest cloth
 vertices and joined along mesh edges, so the cut is a staircase at the scale of one triangle, and
 only the side facing the camera is cut. The bodice cannot be cut. `reset` brings back the whole
 dress. Cloth-cloth contact is off in this demo and has no switch in its panel (`?contact=1` turns
