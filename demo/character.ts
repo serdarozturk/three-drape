@@ -10,7 +10,7 @@ import GUI from 'three/addons/libs/lil-gui.module.min.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ConvexHull } from 'three/addons/math/ConvexHull.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { Drape, SmoothSurface, cutAlong, type DrapeCloth } from '../src/index';
+import { Drape, SmoothSurface, cutAlong, layerGarments, type DrapeCloth } from '../src/index';
 
 /** Body parts the dress is fitted around; arms and hands are left out. */
 const TORSO = /(Hips|Spine|Spine1|Spine2|LeftUpLeg|RightUpLeg|LeftLeg|RightLeg)$/;
@@ -320,7 +320,7 @@ class Attachment {
 export async function run() {
   const stats = document.getElementById('stats')!;
   const query = new URLSearchParams(location.search);
-  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  const renderer = new THREE.WebGLRenderer({ antialias: true, stencil: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
@@ -584,6 +584,9 @@ export async function run() {
   // The shirt: a second cloth over the dress. The two do not collide with each other; the shirt
   // keeps clear of the bodice with a larger collider contact radius of its own.
   const shirtMaterial = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85, side: THREE.DoubleSide });
+  // The shirt and the dress do not feel each other, so the skirt can come through a piece of the
+  // shirt that hangs over it. That is hidden in the drawing: the shirt is always drawn over the dress.
+  const layer = () => layerGarments([surface?.mesh, shirt?.surface.mesh].filter((mesh): mesh is THREE.Mesh => !!mesh));
   let shirt: { cloth: DrapeCloth; surface: SmoothSurface; attachment: Attachment; rest: Float32Array; faces: Uint32Array; pinned: number[] } | null = null;
 
   /*
@@ -820,6 +823,7 @@ export async function run() {
         dress!.rest = rest;
         dress!.faces = cut.faces;
       }
+      layer();
       restartPlayback();
     } catch (error) {
       stats.textContent = String(error);
@@ -894,7 +898,9 @@ export async function run() {
     let missedFirst = false, missedLast = false;
     for (const [x, y] of samples) {
       raycaster.setFromCamera(new THREE.Vector2((x / innerWidth) * 2 - 1, 1 - (y / innerHeight) * 2), camera);
-      const hit = raycaster.intersectObjects(all, false)[0];
+      // The nearest as drawn: the shirt is drawn over the dress, so it wins when it is a little behind.
+      const seen = (found: THREE.Intersection) => found.distance - (found.object === shirt?.surface.mesh ? 0.1 : 0);
+      const hit = raycaster.intersectObjects(all, false).sort((a, b) => seen(a) - seen(b))[0];
       if (!hit || hit.object !== worn.surface.mesh) {
         if (picked.length) missedLast = true; else missedFirst = true;
         continue;
@@ -991,7 +997,7 @@ export async function run() {
       segments: settings.segments, hem: settings.hem, flare: settings.flare, ease: 0.015,
       // Under a shirt only a waistband is left of the bodice: pinned to the body it does not move
       // as the shirt does, and showed through the shirt's back in the run.
-      neckline: settings.shirt ? WAIST + 0.04 : NECKLINE,
+      neckline: NECKLINE,
     });
     dress = {
       rest: Float32Array.from(geometry.getAttribute('position').array), faces: Uint32Array.from(geometry.getIndex()!.array),
@@ -1037,6 +1043,7 @@ export async function run() {
           rest: flat, faces: Uint32Array.from(cut.geometry.getIndex()!.array), pinned: cut.hung,
         };
       }
+      layer();
       restartPlayback();
     } catch (error) {
       stats.textContent = String(error);

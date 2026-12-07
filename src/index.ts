@@ -15,6 +15,7 @@ export type { OptimizerWeights } from './weights';
 export { loadWeights, parseWeights } from './weights';
 export { SmoothSurface } from './smooth';
 export { cutAlong } from './cut';
+export { layerGarments } from './layers';
 
 export interface DrapeOptions {
   /** URL of nedo-weights.bin, its bytes, or already-parsed weights. */

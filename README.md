@@ -135,6 +135,15 @@ against finite differences, and a drape test.
   edges; triangles are not split.
 - `addCloth(mesh, { contactRadius })` (or `cloth.contactRadius`) gives one cloth its own collider
   contact radius in place of `params.contactRadius`, to keep a garment clear of one worn under it.
+- `layerGarments([inner, ..., outer])` draws garments worn over one another in that order,
+  whatever the simulation says. Two cloths do not collide with each other, so the one underneath
+  can come through the one on top; this hides it in the drawing and costs nothing. The outermost
+  is drawn first and marks its pixels in the stencil buffer, and each garment under it is drawn
+  only where none above it has been, however far through it has come. The rest of the scene is
+  sorted by depth as before (an arm in front of a shirt still covers it). It needs a renderer
+  with a stencil buffer (`new WebGLRenderer({ stencil: true })`), opaque garments and one material
+  per garment; call it again when a mesh is replaced. An inner garment that is rightly in front
+  of an outer one (a skirt blown up over a shirt) is hidden too.
 - `new SmoothSurface(cloth.mesh, levels)` makes a finer mesh to draw in place of a cloth (Loop
   subdivision, four triangles out of one per level): hide the cloth's own mesh, add
   `surface.mesh` to the scene and call `surface.update()` after every step. The solver's cost
@@ -363,7 +372,7 @@ with the arms out to the sides, and sewn along the sides, the sleeves and the sh
 sharing vertices: both panels are cut on the same grid, so the seam vertices of the two coincide.
 The flat panels are the cloth's rest shape; it starts wrapped around the body
 (`addCloth(mesh, { start })`) and the solver lets it settle as the arms come down. Under the shirt
-the dress keeps only a waistband of its bodice. The shirt settles and holds standing and walking.
+the dress keeps its bodice; where it comes through the shirt, `layerGarments` hides it. The shirt settles and holds standing and walking.
 It does not hold in the run: within some seconds an arm or a shoulder comes out through a sleeve or
 the neck, differently from one try to the next. Cloth caught between the upper arm and the ribs
 has no side to go to, and only cloth vertices collide with the body. What was tried: a smaller
@@ -371,6 +380,10 @@ neck, shorter sleeves, pinning the shoulder seams next to the neck (kept), holdi
 17 degrees off the ribs (kept), a 12 mm collision margin (kept), a 4 instead of 12 mm contact
 radius (kept). On a grid coarser than 2.2 cm it failed sooner, so the shirt has the same grid at
 every quality (950 vertices; the frame went from 16 to 21 ms at `high`).
+
+The shirt and the dress do not feel each other, so where a cut piece of the shirt hangs over the
+skirt, the skirt can come through it. This is hidden in the drawing, not solved, with
+`layerGarments` (see the API above): the shirt is always drawn over the dress.
 
 `cut the clothes` turns cut mode on, and a note on screen says so; pressing the button again
 leaves it. In cut mode the character stands still (it takes up its animation again afterwards), and
