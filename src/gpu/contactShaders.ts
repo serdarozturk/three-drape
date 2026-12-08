@@ -17,7 +17,7 @@
  */
 import type { ClothModel } from '../model';
 import { DAT_GAMMA, EDGE_EPS } from '../contact';
-import { PARAMS, WORKGROUP } from './shaders';
+import { HEALTHY, PARAMS, WORKGROUP } from './shaders';
 
 /** Rows per block of the prefix sum. */
 const BLOCK = 64;
@@ -588,26 +588,52 @@ const forEachPair = (visit: string) => /* wgsl */ `
   }
 `;
 
-/** Per pair: contact + friction force (pairOut[2p].xyz) and the four corner weights (pairOut[2p + 1]). */
-export const pairForceShader = (layout: ContactLayout) => PARAMS + constants(layout) + CONTACT_MATH + PAIR_IDS + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> cand: array<vec4f>;
-@group(0) @binding(2) var<storage, read> pos: array<vec4f>;
-@group(0) @binding(3) var<storage, read> pairs: array<vec4u>;
-@group(0) @binding(4) var<storage, read_write> pairOut: array<vec4f>;
+/**
+ * Per row, after a detection: every pair takes over the slide the same pair carried before the
+ * detection (see `frictionStick`), or none if it is new. `pairsOld` and `rowsOld` are the list
+ * before the detection, `pairSlide` the slides that go with it.
+ */
+export const carryShader = (layout: ContactLayout) => constants(layout) + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> rows: array<u32>;
+@group(0) @binding(2) var<storage, read> pairs: array<vec4u>;
+@group(0) @binding(3) var<storage, read> rowsOld: array<u32>;
+@group(0) @binding(4) var<storage, read> pairsOld: array<vec4u>;
+@group(0) @binding(5) var<storage, read> pairSlide: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> pairCarried: array<vec4f>;
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let pair = gid.x;
-  if (pair >= arrayLength(&pairs)) { return; }
-  let stored = pairIds(pairs[pair]);
-  let ids = stored.ids;
+  let row = gid.x;
+  if (row >= ROWS) { return; }
+  let capacity = arrayLength(&pairs);
+  let first = rowsOld[row];
+  let last = min(rowsOld[row + 1u], capacity);
+  let end = min(rows[row + 1u], capacity);
+  for (var pair = rows[row]; pair < end; pair++) {
+    let ids = pairs[pair];
+    var slide = vec3f(0.0);
+    for (var old = first; old < last; old++) {
+      if (all(pairsOld[old] == ids)) { slide = pairSlide[old].xyz; break; }
+    }
+    pairCarried[pair] = vec4f(slide, 0.0);
+  }
+}
+`;
+
+/**
+ * Where the two sides of a pair are closest at the candidate, and how far they moved against each
+ * other there during this substep, plus the slide the pair carries. Reads `cand`, `pos` and `pairCarried`.
+ */
+const PAIR_TOUCH = /* wgsl */ `
+struct Touch { separation: vec3f, weights: vec4f, relative: vec3f }
+fn pairTouch(pair: u32, ids: vec4u, edgePair: bool) -> Touch {
   let x0 = cand[ids.x].xyz;
   let x1 = cand[ids.y].xyz;
   let x2 = cand[ids.z].xyz;
   let x3 = cand[ids.w].xyz;
   var separation: vec3f;
   var weights: vec4f;
-  if (!stored.edges) {
+  if (!edgePair) {
     let hit = triangleClosest(x1, x2, x3, x0);
     separation = x0 - hit.point;
     weights = vec4f(1.0, -hit.bary);
@@ -616,17 +642,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     separation = (x0 + st.x * (x1 - x0)) - (x2 + st.y * (x3 - x2));
     weights = vec4f(1.0 - st.x, st.x, st.y - 1.0, -st.y);
   }
-  let distance = length(separation);
+  var relative = weights.x * (x0 - pos[ids.x].xyz) + weights.y * (x1 - pos[ids.y].xyz)
+    + weights.z * (x2 - pos[ids.z].xyz) + weights.w * (x3 - pos[ids.w].xyz);
+  if (params.stick > 0.5) { relative += pairCarried[pair].xyz; }
+  return Touch(separation, weights, relative);
+}
+`;
+
+/** Per pair: contact + friction force (pairOut[2p].xyz) and the four corner weights (pairOut[2p + 1]). */
+export const pairForceShader = (layout: ContactLayout) => PARAMS + constants(layout) + CONTACT_MATH + PAIR_IDS + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> cand: array<vec4f>;
+@group(0) @binding(2) var<storage, read> pos: array<vec4f>;
+@group(0) @binding(3) var<storage, read> pairs: array<vec4u>;
+@group(0) @binding(4) var<storage, read> pairCarried: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> pairOut: array<vec4f>;
+` + PAIR_TOUCH + /* wgsl */ `
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let pair = gid.x;
+  if (pair >= arrayLength(&pairs)) { return; }
+  let stored = pairIds(pairs[pair]);
+  let touch = pairTouch(pair, stored.ids, stored.edges);
+  var weights = touch.weights;
+  let distance = length(touch.separation);
   let radius = params.clothRadius;
   var force = vec3f(0.0);
   if (distance < radius) {
     let penetration = radius - distance;
     var load = params.clothStiffness * (penetration / radius) * penetration;
     var normal = vec3f(0.0);
-    if (distance > 0.0) { normal = separation / distance; } else { load = 0.0; }
-    let relative = weights.x * (x0 - pos[ids.x].xyz) + weights.y * (x1 - pos[ids.y].xyz)
-      + weights.z * (x2 - pos[ids.z].xyz) + weights.w * (x3 - pos[ids.w].xyz);
-    let tangent = relative - dot(relative, normal) * normal;
+    if (distance > 0.0) { normal = touch.separation / distance; } else { load = 0.0; }
+    let tangent = touch.relative - dot(touch.relative, normal) * normal;
     let slip = length(tangent);
     let frictionLoad = params.friction * load;
     let ratio = min(slip / params.frictionEpsilon, 1.0);
@@ -641,6 +687,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (stored.swapped) { weights = weights.zwxy; }
   pairOut[2u * pair] = vec4f(force, 0.0);
   pairOut[2u * pair + 1u] = weights;
+}
+`;
+
+/**
+ * Per pair, at the end of a substep (sticking friction): what a touching pair slid, on top of what
+ * it carried, is carried on, up to the length at which friction is at its full strength. A pair
+ * that does not touch carries nothing, nor does any pair after a substep that diverged.
+ */
+export const pairSettleShader = (layout: ContactLayout) => PARAMS + HEALTHY + constants(layout) + CONTACT_MATH + PAIR_IDS + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> cand: array<vec4f>;
+@group(0) @binding(2) var<storage, read> pos: array<vec4f>;
+@group(0) @binding(3) var<storage, read> pairs: array<vec4u>;
+@group(0) @binding(4) var<storage, read> pairCarried: array<vec4f>;
+@group(0) @binding(5) var<storage, read> glob: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> pairSlide: array<vec4f>;
+` + PAIR_TOUCH + /* wgsl */ `
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let pair = gid.x;
+  if (pair >= arrayLength(&pairs)) { return; }
+  let stored = pairIds(pairs[pair]);
+  let touch = pairTouch(pair, stored.ids, stored.edges);
+  let distance = length(touch.separation);
+  var slide = vec3f(0.0);
+  if (distance < params.clothRadius && distance > 0.0 && healthy(glob[0].x, glob[2].x)) {
+    let normal = touch.separation / distance;
+    slide = touch.relative - dot(touch.relative, normal) * normal;
+    let slid = length(slide);
+    if (slid > params.frictionEpsilon) { slide *= params.frictionEpsilon / slid; }
+  }
+  pairSlide[pair] = vec4f(slide, 0.0);
 }
 `;
 

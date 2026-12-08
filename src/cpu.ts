@@ -29,6 +29,8 @@ export interface EnergyInputs {
   contacts?: ContactTracker;
   /** Contact planes against mesh colliders, from `bodyContacts`; omitted when there are none. */
   body?: BodyContacts;
+  /** The slide each vertex carries over from the substeps before (see `frictionStick`); omitted without it. */
+  carried?: Float64Array;
 }
 
 /** Per vertex: whether a mesh collider is near, and the contact plane (closest point, normal, the point's motion). */
@@ -104,9 +106,10 @@ export function evaluateEnergy(input: EnergyInputs, gradient?: Float64Array): nu
       energy += load * penetration / 3;
       tx -= load * nx; ty -= load * ny; tz -= load * nz;
       // Friction against the collider's own motion.
-      const rx = x[o] - current[o] - mx;
-      const ry = x[o + 1] - current[o + 1] - my;
-      const rz = x[o + 2] - current[o + 2] - mz;
+      const held = input.carried;
+      const rx = x[o] - current[o] - mx + (held ? held[o] : 0);
+      const ry = x[o + 1] - current[o + 1] - my + (held ? held[o + 1] : 0);
+      const rz = x[o + 2] - current[o + 2] - mz + (held ? held[o + 2] : 0);
       const along = rx * nx + ry * ny + rz * nz;
       const sx = rx - along * nx, sy = ry - along * ny, sz = rz - along * nz;
       const slip = Math.hypot(sx, sy, sz);
@@ -421,6 +424,8 @@ export class CpuSolver implements SolverBackend {
   velocity: Float64Array;
   /** Per vertex, the velocity before the current one, along gravity (for the adaptive start). */
   private before: Float64Array;
+  /** The slide each vertex carries over to the next substep (see `frictionStick`). */
+  private carried: Float64Array;
   history: History;
   readonly contacts: ContactTracker;
   private meanEdge: number;
@@ -433,6 +438,7 @@ export class CpuSolver implements SolverBackend {
     this.positions = Float64Array.from(positions);
     this.velocity = new Float64Array(positions.length);
     this.before = new Float64Array(model.vertexCount);
+    this.carried = new Float64Array(positions.length);
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(model.vertexCount, weights.initialScale);
   }
@@ -455,7 +461,7 @@ export class CpuSolver implements SolverBackend {
       const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
         fastest * params.dt, params.dt);
       contacts.rings = settings.rings;
-      contacts.detect(this.positions, settings.radius);
+      contacts.detect(this.positions, settings.radius, !!params.frictionStick && params.selfContactStiffness !== 0);
     } else {
       this.contacts.reset();
     }
@@ -487,7 +493,7 @@ export class CpuSolver implements SolverBackend {
     const gradient = new Float64Array(n * 3);
     const input: EnergyInputs = {
       model, params, material, colliders, x: candidate, inertial, current: this.positions, contacts,
-      body,
+      body, carried: params.frictionStick ? this.carried : undefined,
     };
     // Divergence guard (see DIVERGENCE_GUARD): remember the candidate with the smallest gradient.
     let smallest = Infinity, last = Infinity, kept: Float64Array | undefined;
@@ -519,6 +525,41 @@ export class CpuSolver implements SolverBackend {
     if (kept && !(last <= DIVERGENCE_GUARD * smallest)) {
       candidate.set(kept);
       this.history.logScale.fill(Math.log(this.weights.initialScale));
+    }
+    // Sticking friction: what a vertex on a collider slid, on top of what it carried, is carried
+    // on, up to the length at which friction is at its full strength. Off a collider, nothing.
+    // Cloth on cloth likewise, per contact pair.
+    if (contacts && params.frictionStick && params.selfContactStiffness !== 0) {
+      contacts.settle(candidate, this.positions, params.selfContactRadius, params.frictionEps * params.dt);
+    }
+    {
+      const reach = params.frictionEps * params.dt, plane = new Float64Array(6);
+      for (let v = 0; v < n; v++) {
+        const o = 3 * v;
+        let touched = false, mx = 0, my = 0, mz = 0;
+        const near = (p: ArrayLike<number>, at: number) =>
+          (candidate[o] - p[at]) * p[at + 3] + (candidate[o + 1] - p[at + 1]) * p[at + 4] + (candidate[o + 2] - p[at + 2]) * p[at + 5] < params.contactRadius;
+        if (params.frictionStick && params.contactStiffness !== 0) {
+          for (const c of colliders) {
+            if (c.kind === ColliderKind.None) continue;
+            colliderPlane(c, this.positions[o], this.positions[o + 1], this.positions[o + 2], plane);
+            if (near(plane, 0)) { touched = true; [mx, my, mz] = c.motion; }
+          }
+          if (body?.hit[v] && near(body.planes, 9 * v)) {
+            touched = true;
+            mx = body.planes[9 * v + 6]; my = body.planes[9 * v + 7]; mz = body.planes[9 * v + 8];
+          }
+        }
+        let sx = 0, sy = 0, sz = 0;
+        if (touched) {
+          sx = candidate[o] - this.positions[o] - mx + this.carried[o];
+          sy = candidate[o + 1] - this.positions[o + 1] - my + this.carried[o + 1];
+          sz = candidate[o + 2] - this.positions[o + 2] - mz + this.carried[o + 2];
+          const length = Math.hypot(sx, sy, sz);
+          if (length > reach) { sx *= reach / length; sy *= reach / length; sz *= reach / length; }
+        }
+        this.carried[o] = sx; this.carried[o + 1] = sy; this.carried[o + 2] = sz;
+      }
     }
     const rawVelocity = new Float64Array(n * 3);
     for (let i = 0; i < n * 3; i++) {
@@ -567,6 +608,7 @@ export class CpuSolver implements SolverBackend {
     this.velocity = velocities ? Float64Array.from(velocities) : new Float64Array(positions.length);
     // Given velocities count as steady: no gain yet (gravity is taken to point down here).
     this.before = Float64Array.from({ length: this.model.vertexCount }, (_, v) => -this.velocity[3 * v + 1]);
+    this.carried = new Float64Array(positions.length);
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(this.model.vertexCount, this.weights.initialScale);
     this.contacts.reset();

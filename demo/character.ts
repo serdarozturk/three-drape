@@ -1535,6 +1535,9 @@ export async function run(ui: Widget) {
   materialFolder.add(materialSettings, 'bendStiffness', 0, 0.02, 0.0005).name('bend').onChange(applyMaterial);
   materialFolder.add(materialSettings, 'density', 0.05, 1, 0.05).onChange(applyMaterial);
   materialFolder.add(materialSettings, 'friction', 0, 1.5, 0.05).onChange(applyMaterial);
+  // Off unless switched on here: cloth resting on the body holds on to it instead of creeping.
+  materialFolder.add({ stick: !!drape.params.frictionStick }, 'stick').name('sticking friction')
+    .onChange((on: boolean) => { drape.params.frictionStick = on; });
   const windFolder = gui.addFolder('wind');
   const windControl = windFolder.add(settings, 'windX', -10, 10, 0.5).name('x (m/s)');
   windFolder.add(settings, 'windZ', -10, 10, 0.5).name('z (m/s)');
@@ -1791,7 +1794,7 @@ export async function run(ui: Widget) {
         (shirt ? `shirt     ${shirt.cloth.vertexCount} vertices simulated\n` : '') +
         `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
-        `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time`;
+        `sim rate  ${(fps.cloth * drape.lastSubsteps * drape.params.dt).toFixed(2)}x real time`;
       status.textContent = `${drape.backend === 'webgpu' ? 'WebGPU' : 'CPU'} · ${fps.cloth.toFixed(0)} cloth updates/s`;
     }
     renderer.render(scene, camera);

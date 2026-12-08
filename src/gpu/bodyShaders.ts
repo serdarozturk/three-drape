@@ -228,8 +228,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let motion = chosen.motion;
   var flag = 0.0;
   if (found || rests) { flag = 1.0; }
-  bodyContact[3u * i] = vec4f(point, flag);
-  bodyContact[3u * i + 1u] = vec4f(normal, 0.0);
-  bodyContact[3u * i + 2u] = vec4f(motion, 0.0);
+  bodyContact[4u * i] = vec4f(point, flag);
+  bodyContact[4u * i + 1u] = vec4f(normal, 0.0);
+  bodyContact[4u * i + 2u] = vec4f(motion, 0.0);
 }
 `;

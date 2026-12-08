@@ -49,7 +49,12 @@ export interface SolverParams {
   /** Thickness of the penalty layer around colliders, in metres. */
   contactRadius: number;
   contactStiffness: number;
-  /** Friction smoothing velocity in m/s. */
+  /**
+   * Friction smoothing velocity in m/s. Friction on colliders is at its full strength above this
+   * speed and falls to nothing below it: there is no sticking, so cloth that a small force pulls
+   * along a collider creeps at a part of this speed and does not come to rest. Smaller values
+   * make the creep slower.
+   */
   frictionEps: number;
   /** Cloth-cloth contact: the cloth collides with itself instead of passing through. */
   selfContact: boolean;
@@ -75,6 +80,16 @@ export interface SolverParams {
    * something starts where it is.
    */
   adaptiveStart?: boolean;
+  /**
+   * Cloth sticks to colliders and to cloth. Without it friction acts on how far a vertex slid in one substep,
+   * smoothed below `frictionEps`, so a vertex held by friction alone still creeps: a draped sheet
+   * went on sliding at a millimetre a second for half a minute. With it the slide a vertex has
+   * not been let go of is carried from substep to substep (at most frictionEps dt of it), and
+   * friction acts on the sum: a pull smaller than the friction is met in full and the vertex
+   * stays where it is. Sliding friction is the same either way. Between cloth and cloth it is each
+   * contact pair that carries a slide; a pair keeps it for as long as it stays listed and touching.
+   */
+  frictionStick?: boolean;
 }
 
 export const DEFAULT_PARAMS: SolverParams = {

@@ -30,7 +30,7 @@ struct Params {
   queryRadius: f32, cellFace: f32, cellEdge: f32, rings: f32, // cell*: 1 / cell size of the contact grids
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
-  fallStep: f32, spare0: f32, spare1: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0
+  fallStep: f32, stick: f32, spare1: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick
   vertexCount: u32, faceCount: u32, hingeCount: u32, colliderCount: u32,
   vfOffsets: u32, vhOffsets: u32, nbOffsets: u32, vfList: u32,
   vhList: u32, nbList: u32, contact: u32, rowCapacity: u32, // cloth-cloth contact: on, slots per row of the pair scratch
@@ -54,7 +54,7 @@ export const prepareShader = PARAMS + ELEMENTS + /* wgsl */ `
 @group(0) @binding(5) var<storage, read> faces: array<Face>;
 @group(0) @binding(6) var<storage, read_write> inertial: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> proposed: array<vec4f>;
-@group(0) @binding(8) var<storage, read> body: array<vec4f>; // per vertex: point + hit flag, normal, motion
+@group(0) @binding(8) var<storage, read> body: array<vec4f>; // per vertex: point + hit flag, normal, motion, carried slide
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -86,9 +86,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (pin.w > 0.5) { goal = pin.xyz; }
   // Targets inside a mesh collider are moved out of it (see BODY_START_GAP in src/body.ts).
   if (params.bodyOn > 0.5 && params.contactStiffness != 0.0 && pin.w < 0.5) {
-    let hit = body[3u * i];
+    let hit = body[4u * i];
     if (hit.w > 0.5) {
-      let normal = body[3u * i + 1u].xyz;
+      let normal = body[4u * i + 1u].xyz;
       goal += max(${BODY_START_GAP} * params.contactRadius - dot(goal - hit.xyz, normal), 0.0) * normal;
     }
   }
@@ -186,13 +186,13 @@ export const gradientShader = PARAMS + /* wgsl */ `
 @group(0) @binding(8) var<storage, read> body: array<vec4f>; // per vertex: point + hit flag, normal, motion
 
 /** Penalty and friction gradient of a vertex against the contact plane through \`point\`. */
-fn touch(x: vec3f, current: vec3f, point: vec3f, normal: vec3f, motion: vec3f) -> vec3f {
+fn touch(x: vec3f, current: vec3f, point: vec3f, normal: vec3f, motion: vec3f, carried: vec3f) -> vec3f {
   let gap = dot(x - point, normal);
   let penetration = max(params.contactRadius - gap, 0.0);
   let load = params.contactStiffness * (penetration / params.contactRadius) * penetration;
   if (!(load > 0.0)) { return vec3f(0.0); }
   var total = -load * normal;
-  let relative = x - current - motion;
+  let relative = x - current - motion + carried; // carried: the slide from the substeps before (frictionStick)
   let tangent = relative - dot(relative, normal) * normal;
   let slip = length(tangent);
   let frictionLoad = params.friction * load;
@@ -215,6 +215,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let current = pos[i].xyz;
   let mass = vstatic[2u * i + 1u].x * params.density;
   var total = mass * (x - inertial[i].xyz) / (params.dt * params.dt) - mass * params.gravity.xyz;
+  let carried = params.stick * body[4u * i + 3u].xyz;
 
   if (params.contactStiffness != 0.0) {
     for (var c = 0u; c < params.colliderCount; c++) {
@@ -230,11 +231,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         if (len > 1e-9) { normal = offset / len; }
         point = collider.a.xyz + collider.a.w * normal;
       }
-      total += touch(x, current, point, normal, collider.motion.xyz);
+      total += touch(x, current, point, normal, collider.motion.xyz, carried);
     }
     if (params.bodyOn > 0.5) {
-      let hit = body[3u * i];
-      if (hit.w > 0.5) { total += touch(x, current, hit.xyz, body[3u * i + 1u].xyz, body[3u * i + 2u].xyz); }
+      let hit = body[4u * i];
+      if (hit.w > 0.5) { total += touch(x, current, hit.xyz, body[4u * i + 1u].xyz, body[4u * i + 2u].xyz, carried); }
     }
   }
 
@@ -313,7 +314,7 @@ fn main() {
  * last substep was rejected the optimizer's step scale starts over, then the rms records are cleared.
  * \`keep\` runs after every rms: it saves the candidate with the smallest gradient so far.
  */
-const HEALTHY = /* wgsl */ `
+export const HEALTHY = /* wgsl */ `
 fn healthy(last: f32, earlier: f32) -> bool { return last <= ${DIVERGENCE_GUARD} * min(earlier, last); }
 `;
 
@@ -634,6 +635,7 @@ export const finishShader = PARAMS + HEALTHY + /* wgsl */ `
 @group(0) @binding(3) var<storage, read_write> vel: array<vec4f>; // bound to the scratch velocity buffer
 @group(0) @binding(4) var<storage, read> glob: array<vec4f>;
 @group(0) @binding(5) var<storage, read> best: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> body: array<vec4f>; // per vertex: point + hit flag, normal, motion, carried slide
 
 fn finite(v: vec3f) -> bool { return abs(v.x) + abs(v.y) + abs(v.z) < 1e15; }
 
@@ -644,6 +646,39 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var x = cand[i].xyz;
   if (!healthy(glob[0].x, glob[2].x) || !finite(x)) { x = best[i].xyz; }
   if (!finite(x)) { x = pos[i].xyz; }
+  // Sticking friction: what a vertex on a collider slid, on top of what it carried, is carried on,
+  // up to the length at which friction is at its full strength. Off a collider, nothing.
+  var slide = vec3f(0.0);
+  if (params.stick > 0.5 && params.contactStiffness != 0.0) {
+    let current = pos[i].xyz;
+    var touched = false;
+    var motion = vec3f(0.0);
+    for (var c = 0u; c < params.colliderCount; c++) {
+      let collider = params.colliders[c];
+      let kind = collider.motion.w;
+      if (kind < 0.5) { continue; }
+      var normal = collider.a.xyz;
+      var point = current - (dot(normal, current) - collider.a.w) * normal;
+      if (kind < 1.5) {
+        let offset = current - collider.a.xyz;
+        let len = length(offset);
+        normal = vec3f(0.0, 1.0, 0.0);
+        if (len > 1e-9) { normal = offset / len; }
+        point = collider.a.xyz + collider.a.w * normal;
+      }
+      if (dot(x - point, normal) < params.contactRadius) { touched = true; motion = collider.motion.xyz; }
+    }
+    if (params.bodyOn > 0.5) {
+      let hit = body[4u * i];
+      if (hit.w > 0.5 && dot(x - hit.xyz, body[4u * i + 1u].xyz) < params.contactRadius) { touched = true; motion = body[4u * i + 2u].xyz; }
+    }
+    if (touched) {
+      slide = x - current - motion + body[4u * i + 3u].xyz;
+      let slid = length(slide);
+      if (slid > params.frictionEpsilon) { slide *= params.frictionEpsilon / slid; }
+    }
+  }
+  body[4u * i + 3u] = vec4f(slide, 0.0);
   vel[i] = vec4f((x - pos[i].xyz) / params.dt, 0.0);
   pos[i] = vec4f(x, 0.0);
 }

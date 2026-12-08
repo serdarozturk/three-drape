@@ -434,6 +434,11 @@ export class ContactTracker {
   /** CSR over vertices of the pairs they take part in; entries are pair * 4 + corner. */
   offsets: Uint32Array;
   list = new Uint32Array(4 * 1024);
+  /**
+   * Per pair, the slide it carries over from the substeps before (see `frictionStick`): how far its
+   * two sides slid along each other and have not been let go of. All zero without sticking.
+   */
+  slides = new Float64Array(3 * 1024);
   /** Positions the current pair list was detected at. */
   reference: Float64Array;
   queryRadius = 0;
@@ -488,9 +493,16 @@ export class ContactTracker {
     return false;
   }
 
-  /** Find all vertex-triangle and edge-edge pairs closer than `radius`, skipping topological neighbours. */
-  detect(x: Positions, radius: number) {
+  /**
+   * Find all vertex-triangle and edge-edge pairs closer than `radius`, skipping topological
+   * neighbours. With `keep`, a pair that was listed before keeps the slide it carries.
+   */
+  detect(x: Positions, radius: number, keep = false) {
     const { model, faceSpheres, edgeSpheres } = this;
+    const old = keep && this.count ? {
+      ids: this.ids.slice(0, 4 * this.count), offsets: this.offsets.slice(), list: this.list.slice(0, 4 * this.count),
+      slides: this.slides.slice(0, 3 * this.count), vtCount: this.vtCount,
+    } : undefined;
     const { faces, edges, vertexCount, faceCount } = model;
     const edgeCount = edges.length / 2;
     const started = performance.now();
@@ -616,12 +628,30 @@ export class ContactTracker {
     if (this.list.length < 4 * count) this.list = new Uint32Array(this.ids.length);
     const cursor = offsets.slice(0, vertexCount);
     for (let i = 0; i < 4 * count; i++) this.list[cursor[ids[i]]++] = i;
+
+    if (this.slides.length < 3 * count) this.slides = new Float64Array(3 * (this.ids.length / 4));
+    else this.slides.fill(0, 0, 3 * count);
+    if (old) {
+      // The same pair as before is looked for among the old pairs of its first vertex.
+      for (let pair = 0; pair < count; pair++) {
+        const o = 4 * pair, v = ids[o];
+        for (let e = old.offsets[v]; e < old.offsets[v + 1]; e++) {
+          const q = old.list[e];
+          if (q & 3 || (q < 4 * old.vtCount) !== (pair < this.vtCount)) continue;
+          if (old.ids[q + 1] !== ids[o + 1] || old.ids[q + 2] !== ids[o + 2] || old.ids[q + 3] !== ids[o + 3]) continue;
+          for (let k = 0; k < 3; k++) this.slides[3 * pair + k] = old.slides[3 * (q >> 2) + k];
+          break;
+        }
+      }
+    }
     this.detectMs = performance.now() - started;
   }
 
   /**
    * Penalty contact and lagged-load friction between the listed pairs at `x`; `current` holds the
-   * positions at the start of the substep. Returns the energy and adds its gradient to `gradient`.
+   * positions at the start of the substep. Friction acts on how far the two sides slid along each
+   * other in this substep plus the slide the pair carries. Returns the energy and adds its gradient
+   * to `gradient`.
    */
   energy(x: Float64Array, current: Float64Array, radius: number, stiffness: number, friction: number,
          frictionEpsilon: number, gradient?: Float64Array): number {
@@ -638,7 +668,7 @@ export class ContactTracker {
       let normal: V = [0, 0, 0];
       if (distance > 0) normal = scale(separation, 1 / distance);
       else load = 0;
-      let relative: V = [0, 0, 0];
+      let relative: V = [this.slides[3 * pair], this.slides[3 * pair + 1], this.slides[3 * pair + 2]];
       for (let c = 0; c < 4; c++) relative = add(relative, scale(sub(p[c], at(current, id[c])), weights[c]));
       const tangent = sub(relative, scale(normal, dot(relative, normal)));
       const slip = Math.hypot(...tangent);
@@ -663,6 +693,30 @@ export class ContactTracker {
       }
     }
     return energy;
+  }
+
+  /**
+   * Sticking friction, at the end of a substep that went from `current` to `x`: what a touching
+   * pair slid, on top of what it carried, is carried on, up to `reach`, the length at which
+   * friction is at its full strength. A pair that does not touch carries nothing.
+   */
+  settle(x: Float64Array, current: Float64Array, radius: number, reach: number) {
+    for (let pair = 0; pair < this.count; pair++) {
+      const id = this.ids.subarray(4 * pair, 4 * pair + 4);
+      const p = [at(x, id[0]), at(x, id[1]), at(x, id[2]), at(x, id[3])];
+      const { separation, weights } = pairGeometry(pair < this.vtCount, p[0], p[1], p[2], p[3]);
+      const distance = Math.hypot(...separation);
+      let slide: V = [0, 0, 0];
+      if (distance < radius && distance > 0) {
+        const normal = scale(separation, 1 / distance);
+        let relative: V = [this.slides[3 * pair], this.slides[3 * pair + 1], this.slides[3 * pair + 2]];
+        for (let c = 0; c < 4; c++) relative = add(relative, scale(sub(p[c], at(current, id[c])), weights[c]));
+        slide = sub(relative, scale(normal, dot(relative, normal)));
+        const slid = Math.hypot(...slide);
+        if (slid > reach) slide = scale(slide, reach / slid);
+      }
+      this.slides.set(slide, 3 * pair);
+    }
   }
 
   /**

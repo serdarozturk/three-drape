@@ -5,7 +5,7 @@ import { bodyReach, type BodyFrame, type BodyMesh } from '../body';
 import { bodyQueryShader } from './bodyShaders';
 import {
   blockPrefixShader, blockSumShader, compactShader, contactGatherShader, contactLayout, gridBuildShader,
-  pairForceShader, pairPlaneShader, queryShader, truncateShader, type ContactLayout,
+  carryShader, pairForceShader, pairPlaneShader, pairSettleShader, queryShader, truncateShader, type ContactLayout,
 } from './contactShaders';
 import {
   ColliderKind, MAX_COLLIDERS,
@@ -136,7 +136,7 @@ type Stage = {
 };
 
 /** Buffers that grow with the number of contact pairs; stages bound to them are rebound on growth. */
-const PAIR_BUFFERS = ['pairs', 'pairOut', 'scratch'];
+const PAIR_BUFFERS = ['pairs', 'pairOut', 'scratch', 'pairsOld', 'pairSlide', 'pairCarried'];
 /** Buffers holding the mesh colliders; they are reallocated when a larger collider arrives. */
 const BODY_BUFFERS = ['bodyFrom', 'bodyTo', 'bodyFaces', 'bodyNodes', 'bodyNodes1'];
 /** WebGPU's default limit on workgroups per dispatch, times the workgroup size. */
@@ -167,6 +167,14 @@ export class GpuSolver implements SolverBackend {
    */
   private detection: Stage[] = [];
   private pairForce!: Stage;
+  /**
+   * Sticking friction between cloth and cloth: each pair carries a slide from substep to substep.
+   * `carry` hands the slides on to the pairs of a new detection, `pairSettle` updates them at the
+   * end of the substep. `slidesKept`: whether the slides on the GPU belong to the last substep.
+   */
+  private carry!: Stage;
+  private pairSettle!: Stage;
+  private slidesKept = false;
   private contactGather!: Stage;
   private planePrepare!: Stage;
   private planeIteration!: Stage;
@@ -307,8 +315,9 @@ export class GpuSolver implements SolverBackend {
     create('counts', rows * 4);
     create('blocks', layout.blocks * 8);
     create('rows', (rows + 1) * 4);
+    create('rowsOld', (rows + 1) * 4);
     create('cinfo', 32, storage | GPUBufferUsage.INDIRECT);
-    create('bodyContact', n * 48);
+    create('bodyContact', n * 64); // per vertex: the mesh collider's contact plane (3 rows), the slide carried on (1)
     for (const name of BODY_BUFFERS) create(name, 64);
     this.writeLogScale();
 
@@ -333,7 +342,7 @@ export class GpuSolver implements SolverBackend {
       stage(name, normShader(gamma, beta, half), [input, 'vecs', output], perVertex);
 
     this.prepare = stage('prepare', prepareShader, ['pos', 'vel', 'vstatic', 'adj', 'faces', 'inertial', 'proposed', 'bodyContact'], perVertex);
-    this.finish = stage('finish', finishShader, ['cand', 'pos', 'rawVel', 'glob', 'best'], perVertex);
+    this.finish = stage('finish', finishShader, ['cand', 'pos', 'rawVel', 'glob', 'best', 'bodyContact'], perVertex);
     this.begin = stage('begin', beginShader, ['glob'], once);
     this.smooth = stage('smooth', smoothShader, ['rawVel', 'adj', 'vstatic', 'vel'], perVertex);
     this.physics = [
@@ -374,7 +383,9 @@ export class GpuSolver implements SolverBackend {
       stage('blockPrefix', blockPrefixShader(layout), ['blocks', 'rows', 'cinfo', 'pairs'], once),
       stage('compact', compactShader(layout), ['counts', 'blocks', 'scratch', 'faces', 'edges', 'rows', 'pairs'], perRow),
     ];
-    this.pairForce = stage('pairForce', pairForceShader(layout), ['cand', 'pos', 'pairs', 'pairOut'], once);
+    this.carry = stage('carry', carryShader(layout), ['rows', 'pairs', 'rowsOld', 'pairsOld', 'pairSlide', 'pairCarried'], perRow);
+    this.pairForce = stage('pairForce', pairForceShader(layout), ['cand', 'pos', 'pairs', 'pairCarried', 'pairOut'], once);
+    this.pairSettle = stage('pairSettle', pairSettleShader(layout), ['cand', 'pos', 'pairs', 'pairCarried', 'glob', 'pairSlide'], once);
     this.contactGather = stage('contactGather', contactGatherShader(layout), ['adj', 'rows', 'pairOut', 'vstatic', 'raw'], perVertex);
     this.planePrepare = stage('planePrepare', pairPlaneShader(layout), ['pos', 'proposed', 'pairs', 'pairOut'], once);
     this.planeIteration = stage('planeIteration', pairPlaneShader(layout), ['cand', 'proposed', 'pairs', 'pairOut'], once);
@@ -407,12 +418,17 @@ export class GpuSolver implements SolverBackend {
     this.rowCapacity = grown(this.rowCapacity, perRow);
     const sizes: Record<string, number> = {
       pairs: this.pairCapacity * 16, pairOut: this.pairCapacity * 32, scratch: this.layout.rows * this.rowCapacity * 4,
+      pairsOld: this.pairCapacity * 16, pairSlide: this.pairCapacity * 16, pairCarried: this.pairCapacity * 16,
     };
+    // The new buffers are empty: the slides the pairs carried are gone with the old ones.
+    this.slidesKept = false;
     for (const name of PAIR_BUFFERS) {
       this.buffers[name]?.destroy();
-      this.buffers[name] = this.device.createBuffer({ label: `drape-${name}`, size: sizes[name], usage: GPUBufferUsage.STORAGE });
+      this.buffers[name] = this.device.createBuffer({
+        label: `drape-${name}`, size: sizes[name], usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
     }
-    for (const stage of [...this.detection, this.pairForce, this.contactGather, this.planePrepare,
+    for (const stage of [...this.detection, this.carry, this.pairForce, this.pairSettle, this.contactGather, this.planePrepare,
       this.planeIteration, this.truncatePrepare, this.truncateIteration]) {
       if (stage.bound.some((key) => PAIR_BUFFERS.includes(key))) this.bind(stage);
     }
@@ -531,7 +547,7 @@ export class GpuSolver implements SolverBackend {
       settings.radius, 1 / ((settings.radius + 0.5 * longest) * 1.001), 1 / ((settings.radius + longest) * 1.001),
       settings.rings,
       frame?.start ?? 0, frame?.end ?? 0, frame ? bodyReach(params.contactRadius, frame.travel, frame.body.maxMargin) : 0, frame ? 2 - this.bodyLatest : 0,
-      params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, 0, 0, 0,
+      params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, params.frictionStick ? 1 : 0, 0, 0,
     ], 8);
     u.set([
       model.vertexCount, model.faceCount, model.hingeCount, colliders.length, ...this.adjacencyOffsets.slice(0, 6),
@@ -554,11 +570,23 @@ export class GpuSolver implements SolverBackend {
     if (frame) this.uploadBody(frame);
     this.writeParams(params, material, colliders, frame);
     const contact = params.selfContact;
+    const sticking = contact && !!params.frictionStick && params.selfContactStiffness !== 0;
     const encoder = this.device.createCommandEncoder();
     if (contact) {
       encoder.clearBuffer(this.buffers.heads);
       encoder.clearBuffer(this.buffers.counts);
     }
+    if (sticking) {
+      // The pair list as it is before this substep's detection, for `carry` to look pairs up in.
+      const { pairs, pairsOld, rows, rowsOld } = this.buffers;
+      if (this.slidesKept) {
+        encoder.copyBufferToBuffer(pairs, 0, pairsOld, 0, pairs.size);
+        encoder.copyBufferToBuffer(rows, 0, rowsOld, 0, rows.size);
+      } else {
+        encoder.clearBuffer(rowsOld); // no old pairs: nothing is carried
+      }
+    }
+    this.slidesKept = sticking;
     const pass = encoder.beginComputePass();
     const run = (stage: Stage) => {
       pass.setPipeline(stage.pipeline);
@@ -572,6 +600,7 @@ export class GpuSolver implements SolverBackend {
       pass.dispatchWorkgroupsIndirect(this.buffers.cinfo, 0);
     };
     if (contact) this.detection.forEach(run);
+    if (sticking) run(this.carry);
     if (frame && params.contactStiffness !== 0) run(this.bodyQuery);
     run(this.begin);
     run(this.prepare);
@@ -588,6 +617,7 @@ export class GpuSolver implements SolverBackend {
       if (planes) runPairs(this.planeIteration);
       run(this.truncateIteration);
     }
+    if (sticking) runPairs(this.pairSettle);
     run(this.finish);
     run(this.smooth);
     pass.end();
@@ -672,8 +702,11 @@ export class GpuSolver implements SolverBackend {
     if (given) for (let i = 0; i < given.length; i += 4) given[i + 3] = -given[i + 1];
     queue.writeBuffer(this.buffers.vel, 0, (given ?? zeros) as GPUAllowSharedBufferSource);
     for (const name of ['lastGradient', 'lastUpdate']) queue.writeBuffer(this.buffers[name], 0, zeros);
+    queue.writeBuffer(this.buffers.bodyContact, 0, new Float32Array(this.vertexCount * 16)); // the slides carried on
+
     this.setPinTargets(positions);
     this.writeLogScale();
+    this.slidesKept = false;
     this.wanted = this.longestRow = 0;
     this.longestSeen = 0;
     this.travel = undefined;

@@ -68,7 +68,9 @@ export async function run() {
     drape = await Drape.create({
       weights: new URL(`${import.meta.env.BASE_URL}nedo-weights.bin`, location.href),
       backend: settings.backend as 'auto' | 'webgpu' | 'cpu',
-      params: { dt: 1 / 300, iterations: 5, damping: 0.9, velocitySmoothing: 0.045 },
+      // frictionStick: without it the cloth lying on the ground went on sliding at over a millimetre
+      // a second for half a minute after it had landed (see the README).
+      params: { dt: 1 / 300, iterations: 5, damping: 0.9, velocitySmoothing: 0.045, frictionStick: true },
     });
   } catch (error) {
     stats.textContent = String(error);
@@ -245,7 +247,8 @@ export async function run() {
 
   let time = 0;
   let smoothed = 0;
-  let stepping = false;
+  // Steps under way. The next one is submitted while the last is read back (see `maxPending`).
+  let stepping = 0, draining = false, begun = 0;
   // Frames drawn and cloth updates finished, counted over half a second.
   const fps = { drawn: 0, stepped: 0, since: performance.now(), display: 0, cloth: 0 };
   const countFps = () => {
@@ -257,7 +260,7 @@ export async function run() {
     fps.drawn = fps.stepped = 0;
     fps.since = performance.now();
   };
-  const ready = () => !!cloth && !settings.paused && !building && !stepping;
+  const ready = () => !!cloth && !settings.paused && !building && stepping < (draining ? 1 : drape.maxPending);
   /**
    * One display frame of simulation. A step can take longer than a display frame: the sphere only
    * advances when a step starts, and the drawn ball moves when that step's cloth arrives, so the
@@ -275,24 +278,28 @@ export async function run() {
     const simulated = sphere.center.clone();
     const turned = shell.rotation.y;
     drape.params.wind = [settings.windX, 0, settings.windZ];
-    stepping = true;
-    const started = performance.now();
+    stepping++;
+    const started = (begun = performance.now());
     drape.step(frame).then(() => {
       fps.stepped++;
       ball.position.copy(simulated);
       shape.position.x = simulated.x;
       shape.rotation.y = turned;
     }).finally(() => {
-      stepping = false;
-      // A step that took longer than a display frame goes straight on to the next: waiting for the
-      // next frame would round a 20 ms step up to two frames, 30 cloth updates a second instead of
-      // 50. A faster step waits for the frame, which keeps the cloth at real time.
-      if (ready() && performance.now() - started >= 1000 / 60) advance();
+      stepping--;
+      // A step that took over two display frames to come back: work has piled up behind it, and
+      // the steps under way are let finish before another starts (see the character demo).
+      if (stepping && performance.now() - started > 36) draining = true;
+      if (!stepping) draining = false;
+      // With nothing under way, a step that took longer than a display frame goes straight on to
+      // the next: waiting for the next frame would round a 20 ms step up to two frames. A faster
+      // step waits for the frame, which keeps the cloth at real time.
+      if (!stepping && ready() && performance.now() - started >= 1000 / 60) advance();
     });
   };
   renderer.setAnimationLoop(() => {
     countFps();
-    if (ready()) advance();
+    if (ready() && performance.now() - begun > 8) advance(); // never two steps started together
     if (cloth) {
       smoothed += (drape.lastStepMs - smoothed) * 0.1;
       stats.textContent =
@@ -300,7 +307,7 @@ export async function run() {
         `vertices  ${cloth.vertexCount}\n` +
         `fps       ${fps.display.toFixed(0)} drawn, ${fps.cloth.toFixed(0)} cloth updates\n` +
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
-        `sim rate  ${(drape.lastSubsteps * drape.params.dt * 1000 / Math.max(smoothed, 1e-3)).toFixed(2)}x real time\n` +
+        `sim rate  ${(fps.cloth * drape.lastSubsteps * drape.params.dt).toFixed(2)}x real time\n` +
         `contacts  ${drape.params.selfContact ? `${cloth.solver.contacts.count} pairs` : 'off'}`;
     }
     renderer.render(scene, camera);
