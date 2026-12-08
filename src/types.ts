@@ -67,6 +67,14 @@ export interface SolverParams {
    * it only the penalty force keeps the cloth apart, and fast or thin contacts can tunnel.
    */
   selfContactTruncation: boolean;
+  /**
+   * Where a substep's first candidate starts (the reference's `initialization: adaptive`, from
+   * VBD). Without it: at the inertial position, so gravity is left for the optimizer to find in
+   * every substep. With it a vertex starts as far down as it fell faster during the last substep,
+   * at most a full g dt²: cloth in free fall starts where it will end, cloth that rests on
+   * something starts where it is.
+   */
+  adaptiveStart?: boolean;
 }
 
 export const DEFAULT_PARAMS: SolverParams = {
@@ -120,8 +128,8 @@ export interface SolverBackend {
   readonly vertexCount: number;
   /** Cloth-cloth contact pairs currently tracked. */
   readonly contacts: { count: number; queryRadius: number };
-  /** Advance one substep with the given parameters and colliders. Await it before the next call. */
-  step(params: SolverParams, material: Material, colliders: ColliderData[], body?: BodyFrame): void | Promise<void>;
+  /** Advance one substep with the given parameters and colliders. */
+  step(params: SolverParams, material: Material, colliders: ColliderData[], body?: BodyFrame): void;
   /** Latest positions (xyz per vertex). Resolves once all queued steps have finished. */
   readPositions(): Promise<Float32Array>;
   /** Overwrite pin targets (xyz per vertex; only pinned vertices are read). */

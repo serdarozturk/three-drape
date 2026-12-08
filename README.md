@@ -119,13 +119,17 @@ against finite differences, and a drape test.
   - Cloth that a substep would leave inside the mesh is first moved out to its surface, so a limb
     swinging into a skirt carries it along instead of sinking into it.
 - `drape.step(seconds)` runs `round(seconds / params.dt)` substeps (at most `drape.maxSubsteps`) and
-  resolves when the meshes are updated. It can be called every frame without `await`; calls made
-  while a step is still running are skipped. When a step takes longer than a display frame, move
+  resolves when the meshes are updated. It can be called every frame without `await`. A step is
+  submitted to the GPU when it is called, and up to `drape.maxPending` (2) steps may be under way
+  at once: the next one is computed while the last one's positions are on their way back, which is
+  where a third of the character demo's step time went (17.8 to 12.5 ms a step, Apple M2). Results
+  are written in order; calls beyond the limit are skipped. Set `maxPending` to 1 to have every
+  step finish before the next starts. When a step takes longer than a display frame, move
   colliders only when a step actually starts and draw them where they were for the step that just
   resolved (see the render loop in `demo/sheet.ts`); otherwise the drawn collider runs ahead of the
   cloth and looks as if it passes through it.
 - `drape.params` and `cloth.material` are plain objects read on every step, so everything in them
-  can be changed at runtime: `dt`, `iterations`, `gravity`, `damping`, `velocitySmoothing`, `wind`, `windDrag`,
+  can be changed at runtime: `dt`, `iterations`, `gravity`, `damping`, `velocitySmoothing`, `adaptiveStart`, `wind`, `windDrag`,
   `contactRadius`, `contactStiffness`, `selfContact`, `selfContactRadius`, `selfContactStiffness`,
   `selfContactQueryRadius`, `selfContactTruncation`, and per cloth `density`, `stretchStiffness`,
   `areaStiffness`, `bendStiffness`, `friction`.
@@ -142,7 +146,9 @@ against finite differences, and a drape test.
   the mesh's geometry as the rest shape and starts the cloth at the given world positions and
   velocities. The copies have to be moved a little off their originals first, or they are welded
   together again (`cutDress` in `demo/character.ts` does all of this). The cut follows the mesh's
-  edges; triangles are not split.
+  edges. For a cut that passes between the vertices, `splitEdges(vertexCount, triangles, edges)`
+  first puts a vertex on each edge the cut crosses (you place it: rest shape, position and velocity
+  taken from the edge's two ends); the new vertices are joined by edges that `cutAlong` can follow.
 - `addCloth(mesh, { contactRadius })` (or `cloth.contactRadius`) gives one cloth its own collider
   contact radius in place of `params.contactRadius`, to keep a garment clear of one worn under it.
 - `layerGarments([inner, ..., outer])` draws garments worn over one another in that order,
@@ -399,11 +405,21 @@ skirt, the skirt can come through it. This is hidden in the drawing, not solved,
 `layerGarments` (see the API above): the shirt is always drawn over the dress.
 
 `cut the clothes` turns cut mode on, and a note on screen says so; pressing the button again
-leaves it. In cut mode the character stands still (it takes up its animation again afterwards), and
-dragging across the dress or the shirt cuts each where the stroke lay on it (the camera stops
-turning meanwhile): the stroke is cast onto the drawn surface, snapped to the nearest cloth
-vertices and joined along mesh edges, so the cut is a staircase at the scale of one triangle, and
-only the side facing the camera is cut. The bodice cannot be cut. `reset` brings back the whole
+leaves it. In cut mode the character comes to stand and is then held still like a tailor's dummy
+(it takes up its animation again afterwards) while the cloth is simulated on. A drag that starts
+on the character or within 45 pixels of it cuts (a cut from the side begins in the air next to
+the skirt); one that starts further away turns the view, and zooming works as always, so the
+clothes can be cut from all sides. A stroke cuts one garment: the shirt if it lay on the shirt for
+more than a few pixels, else the dress. Where the stroke crosses an edge of the cloth's mesh on the screen, the cut passes
+through that point, which is the vertex there if one is close and a new vertex on the edge if not
+(`splitEdges`). So the cut is where it was drawn, not along the nearest edges. A cut that
+stops one edge short of the border goes through it, so a piece cut off does not stay hanging by a
+corner. Only the side facing the camera is cut; the inside of a garment counts only where the
+trunk is not in front of it (a flap that has turned over is cut, the shirt's back seen through
+its neck is not). The bodice is pinned to the body, and a cut through it would not open; so the cloth
+within three edges of such a cut is let go of the body and simulated from then on (more cuts free
+more of it). Under the shirt it is one edge: the two garments do not feel each other, and a wider
+flap of the dress folded over and came out through a cut in the shirt. The shirt's shoulder seams, which it hangs by, cannot be cut. `reset` brings back the whole
 dress. Cloth-cloth contact is off in this demo and has no switch in its panel (`?contact=1` turns
 it on: it slows the dress down a lot and makes the skirt tremble), so the cut edges and loose
 strips pass through each other and through the rest of the skirt.
@@ -529,6 +545,11 @@ skirt for a frame in the run, because only cloth vertices collide.
 - Activations and dense weights are float16 where the device supports it, with float32 sums (the
   reference's fused kernels use float16 activations); float32 otherwise.
 - `velocitySmoothing` is an addition (see "Demo settings and look").
+- `adaptiveStart` (off by default) is the reference's `initialization: adaptive`, taken from
+  Vertex Block Descent: the first candidate of a substep leaves out the part of gravity that the
+  vertex did not follow in the last substep, so cloth at rest on something starts where it rests.
+  The reference now defaults to it. Here it made no measurable difference to the running dress,
+  so it stays an option.
 - Wind is an addition: drag on each face from the relative air speed, folded into the inertial
   target of the step. It also acts in still air (`windDrag` with no wind is air resistance).
 - The divergence guard (see "Stability") and moving the step's target out of mesh colliders are

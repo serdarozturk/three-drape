@@ -12,7 +12,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ConvexHull } from 'three/addons/math/ConvexHull.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { action, choice, slider, swatches, toggle } from './panel';
-import { Drape, SmoothSurface, cutAlong, layerGarments, type DrapeCloth } from '../src/index';
+import { Drape, SmoothSurface, cutAlong, splitEdges, layerGarments, type DrapeCloth } from '../src/index';
 
 /** Body parts the dress is fitted around; arms and hands are left out. */
 const TORSO = /(Hips|Spine|Spine1|Spine2|LeftUpLeg|RightUpLeg|LeftLeg|RightLeg)$/;
@@ -282,7 +282,7 @@ class Attachment {
   private part = new THREE.Matrix4();
   private point = new THREE.Vector3();
 
-  constructor(readonly indices: number[], positions: ArrayLike<number>, body: BodySample) {
+  constructor(private indices: number[], positions: ArrayLike<number>, body: BodySample) {
     this.local = new Float32Array(indices.length * 3);
     this.weights = new Float32Array(indices.length * 4);
     indices.forEach((vertex, n) => {
@@ -311,6 +311,16 @@ class Attachment {
       for (let i = 0; i < 16; i++) e[i] += weight * p[i];
     }
     return this.blend;
+  }
+
+  /** Let go of the vertices that `kept` does not accept: they are pins no longer (see `cutDress`). */
+  keep(kept: (vertex: number) => boolean) {
+    const stay = this.indices.map((vertex, n) => (kept(vertex) ? n : -1)).filter((n) => n >= 0);
+    this.local = Float32Array.from(stay.flatMap((n) => [...this.local.subarray(3 * n, 3 * n + 3)]));
+    this.weights = Float32Array.from(stay.flatMap((n) => [...this.weights.subarray(4 * n, 4 * n + 4)]));
+    this.bones = stay.map((n) => this.bones[n]);
+    this.inverses = stay.map((n) => this.inverses[n]);
+    this.indices = stay.map((n) => this.indices[n]);
   }
 
   /** Move the pins to where the bones are now. */
@@ -738,7 +748,14 @@ export async function run(ui: Widget) {
   const shirtMaterial = new THREE.MeshStandardMaterial({ color: 0xf2eadb, roughness: 0.85, side: THREE.DoubleSide });
   // The shirt and the dress do not feel each other, so the skirt can come through a piece of the
   // shirt that hangs over it. That is hidden in the drawing: the shirt is always drawn over the dress.
-  const layer = () => layerGarments([surface?.mesh, shirt?.surface.mesh].filter((mesh): mesh is THREE.Mesh => !!mesh));
+  // The same in the sun's shadow map: a bit of dress that has come through the shirt is hidden in
+  // the picture but shaded the shirt around it. Under a shirt the dress casts its shadow from
+  // about two centimetres further from the sun (the offset is in steps of the depth buffer).
+  const underDepth = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 30000 });
+  const layer = () => {
+    layerGarments([surface?.mesh, shirt?.surface.mesh].filter((mesh): mesh is THREE.Mesh => !!mesh));
+    if (surface) surface.mesh.customDepthMaterial = shirt ? underDepth : undefined;
+  };
   let shirt: { cloth: DrapeCloth; surface: SmoothSurface; attachment: Attachment; rest: Float32Array; faces: Uint32Array; pinned: number[] } | null = null;
 
   /*
@@ -868,10 +885,10 @@ export async function run(ui: Widget) {
     });
   };
   let building = false;
-  let stepping = false;
+  let stepping = 0; // steps under way: the next one is submitted while the last is read back
 
   // The dress as it was cut: its rest shape and triangles, which `slash` changes.
-  let dress: { rest: Float32Array; faces: Uint32Array; pinned: number[]; segments: number; rows: number } | null = null;
+  let dress: { rest: Float32Array; faces: Uint32Array; pinned: number[]; segments: number; rows: number; top: number } | null = null;
 
   /**
    * Cut the skirt open along a random straight line across its front, as a blade would. The cut
@@ -880,8 +897,7 @@ export async function run(ui: Widget) {
    */
   function slash() {
     if (!dress) return;
-    const { segments, rows, pinned } = dress;
-    const top = pinned.length / segments; // the first row below the bodice
+    const { segments, rows, top } = dress; // top: the first row below the bodice
     // A line from a point on the front, in rows down and segments around. From a vertex with an
     // even sum of row and segment both diagonals are edges, and each move below ends on one again.
     const angle = (25 + 130 * Math.random()) * Math.PI / 180;
@@ -917,28 +933,71 @@ export async function run(ui: Widget) {
     return cloth && dress && surface ? { cloth, surface, rest: dress.rest, faces: dress.faces, pinned: dress.pinned } : null;
   };
   let wasCut = false; // the clothes worn now have a cut in them
-  async function cutDress(path: number[], which: Garment = 'dress') {
+  // Edges from a cut through pinned cloth within which the cloth is let go. Under a shirt only the
+  // cut's own edges: the two cloths do not feel each other, and a wider flap of the dress folded
+  // over and came out through the shirt's opening, where nothing hides it.
+  const RELEASE = 3, RELEASE_UNDER = 1;
+  /**
+   * `path` runs along edges. For a cut that passes between the vertices, `splits` lists edges to
+   * put a vertex on first, each as [a, b, t]: the vertex lies at a + t (b - a) and is numbered
+   * after the ones there are, in the order given (see `splitEdges`); `path` may name it.
+   */
+  async function cutDress(path: number[], which: Garment = 'dress', splits: number[][] = []) {
     const worn = garment(which);
     if (!worn || building || path.length < 2) return;
     building = true;
     while (stepping) await new Promise((resolve) => setTimeout(resolve, 10));
     const { pinned } = worn;
-    const count = worn.rest.length / 3;
-    const cut = cutAlong(count, worn.faces, path);
+    const given = worn.rest.length / 3, count = given + splits.length;
+    const split = splits.length ? splitEdges(given, worn.faces, splits.flatMap(([a, b]) => [a, b])) : worn.faces;
+    const cut = cutAlong(count, split, path);
     const total = cut.source.length;
     if (total === count) { building = false; return; }
     wasCut = true;
+    // A cut through pinned cloth (the bodice, which rides on the body) would not open: both of
+    // its sides stay where the body has them. So the cloth within a few edges of the cut is let
+    // go there, and is simulated from now on. Only around the pinned part of the cut: a slit in
+    // the skirt that ends near the waist leaves the waist as it is.
+    let pins = pinned;
+    if (which === 'dress') {
+      const wasPinned = new Uint8Array(count);
+      for (const v of pinned) wasPinned[v] = 1;
+      for (const [k, [from, to]] of splits.entries()) wasPinned[given + k] = wasPinned[from] & wasPinned[to];
+      const onPath = new Uint8Array(count);
+      for (const v of path) onPath[v] = 1;
+      let ring: number[] = [];
+      const free = new Uint8Array(total);
+      for (let v = 0; v < total; v++) if (onPath[cut.source[v]] && wasPinned[cut.source[v]]) { free[v] = 1; ring.push(v); }
+      if (ring.length) {
+        const next: number[][] = Array.from({ length: total }, () => []);
+        for (let t = 0; t < cut.faces.length; t += 3) {
+          for (let k = 0; k < 3; k++) next[cut.faces[t + k]].push(cut.faces[t + ((k + 1) % 3)], cut.faces[t + ((k + 2) % 3)]);
+        }
+        for (let hop = 0; hop < (shirt ? RELEASE_UNDER : RELEASE); hop++) {
+          const following: number[] = [];
+          for (const v of ring) for (const w of next[v]) if (!free[w]) { free[w] = 1; following.push(w); }
+          ring = following;
+        }
+        pins = pinned.filter((v) => !free[v]);
+      }
+    }
     const before = worn.cloth, now = before.mesh.geometry.getAttribute('position').array as Float32Array;
     const shots = playback.shots, a = shots[shots.length - 2], b = shots[shots.length - 1];
     const was = a && (which === 'shirt' ? a.shirt : a.cloth), is = b && (which === 'shirt' ? b.shirt : b.cloth);
     const moving = was && is && was.length === now.length && is.length === now.length && b.time > a.time;
     const rest = new Float32Array(3 * total), positions = new Float32Array(3 * total), velocities = new Float32Array(3 * total);
+    /** A value at a vertex of the split mesh: a vertex on an edge takes it from the edge's ends. */
+    const at = (values: ArrayLike<number>, v: number, c: number) => {
+      if (v < given) return values[3 * v + c];
+      const [from, to, t] = splits[v - given];
+      return values[3 * from + c] + t * (values[3 * to + c] - values[3 * from + c]);
+    };
     for (let v = 0; v < total; v++) {
-      const from = 3 * cut.source[v];
+      const from = cut.source[v];
       for (let c = 0; c < 3; c++) {
-        rest[3 * v + c] = worn.rest[from + c];
-        positions[3 * v + c] = now[from + c];
-        if (moving) velocities[3 * v + c] = (is[from + c] - was[from + c]) / (b.time - a.time);
+        rest[3 * v + c] = at(worn.rest, from, c);
+        positions[3 * v + c] = at(now, from, c);
+        if (moving) velocities[3 * v + c] = (at(is, from, c) - at(was, from, c)) / (b.time - a.time);
       }
     }
     // A copy lies where its original does, and vertices at the same place are welded together
@@ -968,7 +1027,7 @@ export async function run(ui: Widget) {
     mesh.visible = false;
     try {
       const made = await drape.addCloth(mesh, {
-        pin: pinned, material: materialSettings, start: { positions, velocities },
+        pin: pins, material: materialSettings, start: { positions, velocities },
         contactRadius: which === 'shirt' ? SHIRT_CONTACT : undefined,
       });
       drape.removeCloth(before);
@@ -985,6 +1044,11 @@ export async function run(ui: Widget) {
         surface = drawn;
         dress!.rest = rest;
         dress!.faces = cut.faces;
+        if (pins !== pinned) {
+          const stays = new Set(pins);
+          dress!.pinned = pins;
+          attachment!.keep((v) => stays.has(v));
+        }
       }
       layer();
       restartPlayback();
@@ -995,11 +1059,13 @@ export async function run(ui: Widget) {
   }
 
   /*
-   * The blade: with `blade` on, dragging over the dress cuts it where the pointer went. The stroke
-   * is sampled every few pixels; each sample is cast into the scene and takes the dress vertex
-   * nearest to where it lands on the drawn skirt, and the vertices found are joined along the
-   * mesh's edges into the path to cut. A stroke that starts or ends off the dress cuts through
-   * the border there, if the border is close to its first or last vertex.
+   * The blade: with `blade` on, dragging over the clothes cuts them where the pointer went. The
+   * stroke is a line on the screen, and so are the edges of the cloth's mesh under it: where the
+   * stroke crosses an edge the cut passes through that point. Close to an end of the edge that is
+   * the vertex there; anywhere else the edge gets a new vertex (see `splitEdges`), so the cut goes
+   * where it was drawn and not along the nearest edges of the mesh, which made every slanted cut
+   * a staircase. A stroke that comes onto the cloth or leaves it over its border crosses a border
+   * edge, and the cut is open there.
    */
   const stroke: number[][] = [];
   const trace = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -1009,30 +1075,152 @@ export async function run(ui: Widget) {
   trace.appendChild(traceLine);
   document.body.appendChild(trace);
   const raycaster = new THREE.Raycaster();
-  function bladePath(points: number[][], which: Garment = 'dress'): number[] {
+  /** A ray from the camera through a point of the window. */
+  const aim = (x: number, y: number) => {
+    const frame = renderer.domElement.getBoundingClientRect();
+    raycaster.setFromCamera(new THREE.Vector2(((x - frame.left) / frame.width) * 2 - 1, 1 - ((y - frame.top) / frame.height) * 2), camera);
+  };
+  /** Is the trunk, the neck or the head on the ray, nearer than `distance`? Bones with 11 cm around them. */
+  const trunk: THREE.Object3D[] = [];
+  shown.traverse((object) => { if ((object as THREE.Bone).isBone && /(Hips|Spine\d?|Neck|Head)$/.test(object.name)) trunk.push(object); });
+  const joint = new THREE.Vector3(), parentJoint = new THREE.Vector3(), onRay = new THREE.Vector3();
+  const trunkBefore = (distance: number) => trunk.some((bone) => {
+    if (!bone.parent || !trunk.includes(bone.parent)) return false;
+    bone.getWorldPosition(joint);
+    bone.parent.getWorldPosition(parentJoint);
+    return raycaster.ray.distanceSqToSegment(parentJoint, joint, onRay) < 0.11 ** 2 && onRay.distanceTo(raycaster.ray.origin) < distance - 0.03;
+  });
+  const SNAP = 0.3; // a crossing this near an end of its edge, as a part of the edge, is that end
+  function bladePath(points: number[][], which: Garment = 'dress'): { path: number[]; splits: number[][]; on: number } {
+    const nothing = { path: [] as number[], splits: [] as number[][], on: 0 };
     const worn = garment(which);
-    if (!worn || points.length < 2) return [];
+    if (!worn || points.length < 2) return nothing;
     const count = worn.rest.length / 3;
     const shown = which === 'shirt' ? playback.shirtOnScreen : playback.onScreen;
     const where = shown?.length === 3 * count ? shown : worn.cloth.mesh.geometry.getAttribute('position').array;
     // The stroke cuts what it is drawn on: where another garment is in front, this one is missed.
     const all = [surface?.mesh, shirt?.surface.mesh].filter((mesh): mesh is THREE.Mesh => !!mesh);
+    // The shirt's pins (its shoulder seams) are left alone: it hangs by them. The dress's bodice
+    // is cut like the rest, and comes off the body around the cut (see `cutDress`).
     const fixed = new Uint8Array(count);
-    for (const v of worn.pinned) fixed[v] = 1;
-    // Neighbours along edges, and which vertices are on the border (an edge with one triangle).
-    const next: number[][] = Array.from({ length: count }, () => []);
-    const sides = new Map<number, number>();
+    if (which === 'shirt') for (const v of worn.pinned) fixed[v] = 1;
+    // Samples a few pixels apart along the stroke.
+    const samples: number[][] = [points[0]];
+    for (const point of points) {
+      const last = samples[samples.length - 1], gap = Math.hypot(point[0] - last[0], point[1] - last[1]);
+      for (let k = 1; k <= Math.floor(gap / 5); k++) samples.push([last[0] + ((point[0] - last[0]) * 5 * k) / gap, last[1] + ((point[1] - last[1]) * 5 * k) / gap]);
+    }
+    if (samples.length < 2) return nothing;
+    // Where each sample lands on this garment, if it does.
+    const hits: (THREE.Vector3 | null)[] = samples.map(([x, y]) => {
+      aim(x, y);
+      // The nearest as drawn: the shirt is drawn over the dress, so it wins when it is a little behind.
+      const seen = (found: THREE.Intersection) => found.distance - (found.object === shirt?.surface.mesh ? 0.1 : 0);
+      const hit = raycaster.intersectObjects(all, false).sort((a, b) => seen(a) - seen(b))[0];
+      if (!hit || hit.object !== worn.surface.mesh || !hit.face) return null;
+      // Through the neck of the shirt the inside of its back is seen, and a stroke that started on
+      // the neck cut the back. So cloth seen from inside (the shirt's triangles face out, the
+      // dress's in) counts only where the trunk is not in front of it: a flap that has turned over
+      // is cut, the far side of a garment is not.
+      const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+      const inside = normal.dot(raycaster.ray.direction) * (which === 'shirt' ? 1 : -1) > 0;
+      return inside && trunkBefore(hit.distance) ? null : hit.point.clone();
+    });
+    const on = hits.filter((hit) => hit).length; // samples that landed on this garment
+    if (!on) return nothing;
+    nothing.on = on;
+    /** Where the stroke landed around sample i: at it, or at the nearest sample that landed. */
+    const landed = (i: number) => {
+      for (let k = 0; k <= 4; k++) {
+        const hit = hits[i - k] ?? hits[i + 1 + k];
+        if (hit) return hit;
+      }
+      return null;
+    };
+    // The cloth's vertices on the screen, in the pixels the stroke is in.
+    const frame = renderer.domElement.getBoundingClientRect();
+    const screen = new Float32Array(2 * count), corner = new THREE.Vector3();
+    let behind = false;
+    for (let v = 0; v < count; v++) {
+      corner.set(where[3 * v], where[3 * v + 1], where[3 * v + 2]).project(camera);
+      if (corner.z > 1) behind = true;
+      screen[2 * v] = frame.left + ((corner.x + 1) / 2) * frame.width;
+      screen[2 * v + 1] = frame.top + ((1 - corner.y) / 2) * frame.height;
+    }
+    if (behind) return nothing; // the camera is inside the cloth
+    const box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [x, y] of samples) {
+      box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y);
+      box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y);
+    }
+    // Each edge once, and how long the edges are.
     const faces = worn.faces;
+    const edges = new Map<number, number[]>();
+    let length = 0;
     for (let t = 0; t < faces.length; t += 3) {
       for (let k = 0; k < 3; k++) {
         const a = faces[t + k], b = faces[t + ((k + 1) % 3)];
         const key = Math.min(a, b) * count + Math.max(a, b);
+        if (edges.has(key)) continue;
+        edges.set(key, [Math.min(a, b), Math.max(a, b)]);
+        length += Math.hypot(where[3 * a] - where[3 * b], where[3 * a + 1] - where[3 * b + 1], where[3 * a + 2] - where[3 * b + 2]);
+      }
+    }
+    const reach = 1.5 * (length / edges.size);
+    // Where the stroke crosses the edges. The far side of the cloth is under the stroke as well:
+    // a crossing counts where the stroke landed near it.
+    const crossings: { along: number; a: number; b: number; t: number }[] = [];
+    for (const [a, b] of edges.values()) {
+      if (fixed[a] && fixed[b]) continue;
+      const ax = screen[2 * a], ay = screen[2 * a + 1], bx = screen[2 * b], by = screen[2 * b + 1];
+      if (Math.max(ax, bx) < box[0] || Math.min(ax, bx) > box[2] || Math.max(ay, by) < box[1] || Math.min(ay, by) > box[3]) continue;
+      for (let i = 0; i + 1 < samples.length; i++) {
+        const [px, py] = samples[i], qx = samples[i + 1][0] - px, qy = samples[i + 1][1] - py;
+        const ex = bx - ax, ey = by - ay, cross = qx * ey - qy * ex;
+        if (Math.abs(cross) < 1e-9) continue;
+        const s = ((ax - px) * ey - (ay - py) * ex) / cross, t = ((ax - px) * qy - (ay - py) * qx) / cross;
+        if (s < 0 || s >= 1 || t < 0 || t > 1) continue;
+        // (The drawn surface lies a little inside the mesh at its border, so the samples on both
+        // sides of a border edge can have missed.)
+        const hit = landed(i);
+        if (!hit) break;
+        const d = Math.hypot(
+          where[3 * a] + t * (where[3 * b] - where[3 * a]) - hit.x,
+          where[3 * a + 1] + t * (where[3 * b + 1] - where[3 * a + 1]) - hit.y,
+          where[3 * a + 2] + t * (where[3 * b + 2] - where[3 * a + 2]) - hit.z);
+        if (d < reach) crossings.push({ along: i + s, a, b, t });
+        break; // an edge is cut once, where the stroke first comes to it
+      }
+    }
+    crossings.sort((a, b) => a.along - b.along);
+    // The points of the cut in the order of the stroke: vertices, and edges to put a vertex on.
+    // Vertices that may not be cut (`fixed`) are left alone.
+    const splits: number[][] = [], nodes: number[] = [], taken = new Set<number>();
+    for (const { a, b, t } of crossings) {
+      const near = t < SNAP ? a : t > 1 - SNAP ? b : -1;
+      if (near >= 0 && !fixed[near]) {
+        if (!taken.has(near)) { taken.add(near); nodes.push(near); }
+      } else if (t > SNAP / 2 && t < 1 - SNAP / 2) {
+        nodes.push(count + splits.length);
+        splits.push([a, b, t]);
+      }
+    }
+    if (nodes.length < 2) return nothing;
+    // The mesh with those vertices in it: who is joined to whom, and which vertices are on the border.
+    const total = count + splits.length;
+    const split = splits.length ? splitEdges(count, faces, splits.flatMap(([a, b]) => [a, b])) : faces;
+    const next: number[][] = Array.from({ length: total }, () => []);
+    const sides = new Map<number, number>();
+    for (let t = 0; t < split.length; t += 3) {
+      for (let k = 0; k < 3; k++) {
+        const a = split[t + k], b = split[t + ((k + 1) % 3)];
+        const key = Math.min(a, b) * total + Math.max(a, b);
         if (!sides.has(key)) { next[a].push(b); next[b].push(a); }
         sides.set(key, (sides.get(key) ?? 0) + 1);
       }
     }
-    const border = new Uint8Array(count);
-    for (const [key, uses] of sides) if (uses === 1) border[Math.floor(key / count)] = border[key % count] = 1;
+    const border = new Uint8Array(total);
+    for (const [key, uses] of sides) if (uses === 1) border[Math.floor(key / total)] = border[key % total] = 1;
     /** The shortest way along edges from a vertex to the first one that `wanted` accepts, within `reach` edges. */
     const walk = (from: number, wanted: (v: number) => boolean, reach: number) => {
       const before = new Map<number, number>([[from, -1]]);
@@ -1045,68 +1233,83 @@ export async function run(ui: Widget) {
             while (before.get(way[0])! >= 0) way.unshift(before.get(way[0])!);
             return way;
           }
-          for (const w of next[v]) if (!before.has(w) && !fixed[w]) { before.set(w, v); following.push(w); }
+          for (const w of next[v]) if (!before.has(w) && !(w < count && fixed[w])) { before.set(w, v); following.push(w); }
         }
         ring = following;
       }
       return null;
     };
-    // Samples a few pixels apart along the stroke.
-    const samples: number[][] = [points[0]];
-    for (const point of points) {
-      const last = samples[samples.length - 1], gap = Math.hypot(point[0] - last[0], point[1] - last[1]);
-      for (let k = 1; k <= Math.floor(gap / 5); k++) samples.push([last[0] + ((point[0] - last[0]) * 5 * k) / gap, last[1] + ((point[1] - last[1]) * 5 * k) / gap]);
-    }
-    const frame = renderer.domElement.getBoundingClientRect(); // the stroke is in window pixels
-    const picked: number[] = [];
-    let missedFirst = false, missedLast = false;
-    for (const [x, y] of samples) {
-      raycaster.setFromCamera(new THREE.Vector2(((x - frame.left) / frame.width) * 2 - 1, 1 - ((y - frame.top) / frame.height) * 2), camera);
-      // The nearest as drawn: the shirt is drawn over the dress, so it wins when it is a little behind.
-      const seen = (found: THREE.Intersection) => found.distance - (found.object === shirt?.surface.mesh ? 0.1 : 0);
-      const hit = raycaster.intersectObjects(all, false).sort((a, b) => seen(a) - seen(b))[0];
-      if (!hit || hit.object !== worn.surface.mesh) {
-        if (picked.length) missedLast = true; else missedFirst = true;
-        continue;
-      }
-      missedLast = false;
-      let best = -1, bestSq = Infinity;
-      for (let v = 0; v < count; v++) {
-        const d = (where[3 * v] - hit.point.x) ** 2 + (where[3 * v + 1] - hit.point.y) ** 2 + (where[3 * v + 2] - hit.point.z) ** 2;
-        if (d < bestSq && !fixed[v]) { bestSq = d; best = v; }
-      }
-      if (best >= 0 && bestSq < 0.05 ** 2 && picked[picked.length - 1] !== best) picked.push(best);
-    }
-    if (!picked.length) return [];
-    // Where two samples in a row cannot be joined (at the outline the cloth turns away from the
-    // camera, and a few pixels are a long way along it), the path starts again from the later one,
-    // and the longest stretch is the cut. Holding on to the earlier one would lose the whole stroke.
-    let path = [picked[0]], longest: number[] = [];
-    for (let i = 1; i < picked.length; i++) {
-      const way = walk(path[path.length - 1], (v) => v === picked[i], 12);
+    // Two points in a row are joined by an edge when the stroke went through one triangle from
+    // the one to the other. Where they are not (the stroke left the cloth for a moment: a hand in
+    // front, the outline), they are joined along edges if that is not far, and else the cut starts
+    // again and its longest stretch is kept.
+    let path = [nodes[0]], longest: number[] = [];
+    for (let i = 1; i < nodes.length; i++) {
+      const way = walk(path[path.length - 1], (v) => v === nodes[i], 10);
       if (way) path.push(...way.slice(1));
       else {
         if (path.length > longest.length) longest = path;
-        path = [picked[i]];
+        path = [nodes[i]];
       }
     }
     if (longest.length > path.length) path = longest;
-    if (missedFirst && !border[path[0]]) {
-      const way = walk(path[0], (v) => border[v] === 1, 3);
+    // The cut runs from the first edge the stroke crossed to the last. A stroke that began or
+    // ended off the cloth without crossing a border edge on the screen (the border seen edge on)
+    // still cuts through the border, if it is close; and a cut that stops one edge short of the
+    // border goes through as well, as cloth would tear there. Without this a piece cut off stayed
+    // hanging by a corner.
+    if (!border[path[0]]) {
+      const way = walk(path[0], (v) => border[v] === 1, hits[0] ? 1 : 3);
       if (way) path = [...way.slice(1).reverse(), ...path];
     }
-    if (missedLast && !border[path[path.length - 1]]) {
-      const way = walk(path[path.length - 1], (v) => border[v] === 1, 3);
+    if (!border[path[path.length - 1]]) {
+      const way = walk(path[path.length - 1], (v) => border[v] === 1, hits[hits.length - 1] ? 1 : 3);
       if (way) path.push(...way.slice(1));
     }
-    return path;
+    if (path.length < 2) return nothing;
+    // Only the new vertices the cut passes through are made.
+    const kept = splits.map((_, k) => path.includes(count + k));
+    const renumbered = new Map<number, number>();
+    kept.forEach((keep, k) => keep && renumbered.set(count + k, count + renumbered.size));
+    return { path: path.map((v) => renumbered.get(v) ?? v), splits: splits.filter((_, k) => kept[k]), on };
   }
+  /**
+   * Is this point of the window on the character or close beside it? Close counts: a cut from the
+   * side begins in the air next to the skirt. The cloth's vertices and the body's joints on the
+   * screen, with 45 pixels around them.
+   */
+  const figureBones: THREE.Object3D[] = [];
+  shown.traverse((object) => { if ((object as THREE.Bone).isBone) figureBones.push(object); });
+  const onFigure = (x: number, y: number) => {
+    const frame = renderer.domElement.getBoundingClientRect(), at = new THREE.Vector3();
+    const near = () => {
+      at.project(camera);
+      return Math.hypot(frame.left + ((at.x + 1) / 2) * frame.width - x, frame.top + ((1 - at.y) / 2) * frame.height - y) < 45;
+    };
+    for (const shownCloth of [playback.onScreen, playback.shirtOnScreen]) {
+      if (!shownCloth) continue;
+      for (let i = 0; i < shownCloth.length; i += 3) if (at.set(shownCloth[i], shownCloth[i + 1], shownCloth[i + 2]) && near()) return true;
+    }
+    return figureBones.some((bone) => bone.getWorldPosition(at) && near());
+  };
+  // In cut mode a drag that starts on the character or close to it cuts, and one that starts away
+  // from it turns the view as always: clothes are cut from all sides. Before the controls hear of
+  // it (capture).
   renderer.domElement.addEventListener('pointerdown', (event) => {
     if (!settings.blade || event.button !== 0) return;
+    if (!event.isPrimary) { // a second finger: this is a pinch, not a cut
+      stroke.length = 0;
+      traceLine.setAttribute('points', '');
+      controls.enableRotate = true;
+      return;
+    }
+    const cutting = onFigure(event.clientX, event.clientY);
+    controls.enableRotate = !cutting;
+    if (!cutting) return;
     renderer.domElement.setPointerCapture(event.pointerId);
     stroke.length = 0;
     stroke.push([event.clientX, event.clientY]);
-  });
+  }, { capture: true });
   renderer.domElement.addEventListener('pointermove', (event) => {
     if (!stroke.length) return;
     stroke.push([event.clientX, event.clientY]);
@@ -1115,12 +1318,15 @@ export async function run(ui: Widget) {
   const endStroke = () => {
     if (!stroke.length) return;
     // Each garment is cut where the stroke lay on it.
-    const cuts = (['shirt', 'dress'] as const).map((which) => ({ which, path: bladePath(stroke, which) }));
+    // One stroke cuts one garment: a cut down the shirt that ends on the skirt below it is not
+    // meant for the skirt. The outer one, if the stroke lay on it for more than a few pixels:
+    // scissors meet what is on top, and around an open shirt every stroke begins or ends on the
+    // dress under it. (Samples are 5 pixels apart.)
+    const cuts = (['shirt', 'dress'] as const).map((which) => ({ which, ...bladePath(stroke, which) }));
     stroke.length = 0;
     traceLine.setAttribute('points', '');
-    (async () => {
-      for (const { which, path } of cuts) if (path.length > 1) await cutDress(path, which);
-    })();
+    const { which, path, splits } = cuts[0].on >= 3 || cuts[0].on >= cuts[1].on ? cuts[0] : cuts[1];
+    if (path.length > 1) cutDress(path, which, splits);
   };
   renderer.domElement.addEventListener('pointerup', endStroke);
   renderer.domElement.addEventListener('pointercancel', endStroke);
@@ -1176,7 +1382,7 @@ export async function run(ui: Widget) {
     });
     dress = {
       rest: Float32Array.from(geometry.getAttribute('position').array), faces: Uint32Array.from(geometry.getIndex()!.array),
-      pinned, segments: settings.segments, rows,
+      pinned, segments: settings.segments, rows, top: pinned.length / settings.segments,
     };
     const mesh = new THREE.Mesh(geometry, dressMaterial);
     mesh.castShadow = mesh.receiveShadow = true;
@@ -1284,19 +1490,22 @@ export async function run(ui: Widget) {
   // One button turns the blade on and off. While it is on, dragging cuts and does not turn the
   // view (the wheel still zooms), and a note on screen says so.
   const hint = document.createElement('div');
-  hint.textContent = 'Cut mode: drag across the clothes to cut them.';
+  hint.textContent = 'Drag across the clothes to cut · away from them to turn';
   hint.className = 'hint';
   hint.style.display = 'none';
   stage.appendChild(hint);
   let sync = () => {};
   settings.cut = () => {
     settings.blade = !settings.blade;
-    controls.enableRotate = !settings.blade;
+    controls.enableRotate = true; // decided at each press while cutting (see the pointerdown above)
+    bladeTime = 0;
+    held = null;
     renderer.domElement.style.cursor = settings.blade ? 'crosshair' : '';
     hint.style.display = settings.blade ? '' : 'none';
     cutButton.name(settings.blade ? 'stop cutting' : 'cut the clothes');
     // The character stands still to be cut: on a running one the stroke lands somewhere else by
-    // the time it is finished. Leaving cut mode takes up the animation again.
+    // the time it is finished. Once it stands it does not move at all, like a tailor's dummy (see
+    // `advance`); the cloth is simulated on. Leaving cut mode takes up the animation again.
     if (settings.blade) {
       resume = { animation: settings.animation, turn: settings.turn };
       settings.animation = 'idle';
@@ -1310,6 +1519,8 @@ export async function run(ui: Widget) {
     sync();
   };
   let resume: { animation: string; turn: number } | null = null;
+  let bladeTime = 0; // simulated seconds in cut mode
+  let held: ReturnType<typeof pose> | null = null; // the pose the character is held in while it is cut
   const cutButton = dressFolder.add(settings, 'cut').name('cut the clothes');
   const shirtControl = dressFolder.add(settings, 'shirt').onChange(() => { fitMargin(); rebuild(); });
   const shirtColorControl = dressFolder.addColor(shirtMaterial, 'color').name('shirt color');
@@ -1469,7 +1680,13 @@ export async function run(ui: Widget) {
   /** One display frame of simulation: pose the actor, move the pins, step, then show that pose. */
   const advance = () => {
     const frame = settings.substepsPerFrame * drape.params.dt;
-    mixer.update(frame * settings.speed);
+    // In cut mode the pose is held once the character has come to stand (half a second).
+    // The pose is put back every step: the hands and arms are moved clear of the cloth after it,
+    // and a mixer that is not moving does not write the bones again.
+    if (settings.blade) bladeTime += frame;
+    if (held) held.forEach(({ p, q }, i) => { actorBones[i].position.copy(p); actorBones[i].quaternion.copy(q); });
+    else mixer.update(frame * settings.speed);
+    if (settings.blade && bladeTime > 0.5) held ??= pose();
     actor.rotation.y += settings.turn * frame;
     clearHands();
     clearArms();
@@ -1478,18 +1695,25 @@ export async function run(ui: Widget) {
     shirt?.attachment.apply(shirt.cloth);
     const snapshot = pose(), heading = actor.rotation.y;
     drape.params.wind = [settings.windX, 0, settings.windZ];
-    stepping = true;
+    stepping++;
+    const begun = (schedule.started = performance.now());
+    schedule.simulated += frame; // counted when it starts: the next step may start before this one is back
     return drape.step(frame).then(() => {
       fps.stepped++;
       record(snapshot, heading, frame);
-      schedule.simulated += frame;
     }).finally(() => {
-      stepping = false;
+      stepping--;
+      // A step that took over two display frames to come back: work has piled up behind it. The
+      // steps under way are let finish before another starts. Going on two at a time keeps the
+      // pile, and every step then takes as long (44 cloth updates a second where 60 were possible).
+      if (stepping && performance.now() - begun > 36) draining = true;
+      if (!stepping) draining = false;
       // Behind the clock: straight on to the next step. Waiting for the next display frame would
       // round a 20 ms step up to two frames, and would never make up for a late step. Only while
       // frames are being drawn, though: a tab in the background or a hidden pane draws few or
       // none, and stepping on at full speed there would take the GPU from whatever is in front.
-      if (ready() && !document.hidden && performance.now() - schedule.frame < 100 && due()) advance();
+      // And only with no other step under way (see `apart`).
+      if (!stepping && ready() && !document.hidden && performance.now() - schedule.frame < 100 && due()) advance();
     });
   };
   /*
@@ -1500,7 +1724,14 @@ export async function run(ui: Widget) {
    * updates a second, changing all the time, where 60 were possible.) A solver that cannot keep
    * up is not asked to: more than three steps behind, the clock is set back.
    */
-  const schedule = { origin: 0, simulated: 0, last: 0, frame: 0 };
+  const schedule = { origin: 0, simulated: 0, last: 0, frame: 0, started: 0 };
+  /*
+   * With a step under way, the next one starts only at a display frame, and never within half a
+   * frame of the last. Started the moment a result came back, the steps kept two under way all
+   * the time and each then took 46 ms to come back where it takes 28: 44 cloth updates a second
+   * in place of 60, fewer than without the overlap, and it did not recover by itself.
+   */
+  const apart = () => performance.now() - schedule.started > 8;
   const due = () => {
     const now = performance.now(), frame = settings.substepsPerFrame * drape.params.dt;
     if (now - schedule.last > 250) { // just started, or paused for a while
@@ -1512,7 +1743,8 @@ export async function run(ui: Widget) {
     if (behind > 3 * frame) schedule.origin = now - (schedule.simulated + 3 * frame) * 1000;
     return behind > -0.5 * frame;
   };
-  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !settling && !stepping && inSight;
+  let draining = false;
+  const ready = () => !!cloth && !!attachment && !settings.paused && !building && !settling && stepping < (draining ? 1 : drape.maxPending) && inSight;
 
   // Frames drawn and cloth updates finished, counted over half a second.
   const fps = { drawn: 0, stepped: 0, since: performance.now(), display: 0, cloth: 0 };
@@ -1530,7 +1762,7 @@ export async function run(ui: Widget) {
   renderer.setAnimationLoop((time: number) => {
     countFps();
     schedule.frame = performance.now();
-    if (ready() && due()) advance();
+    if (ready() && apart() && due()) advance();
     // The frame's own time, not the time this callback happens to run: display frames are evenly
     // spaced, callbacks are not, and the playback clock should move by the same amount every frame.
     if (frozen) {
@@ -1565,8 +1797,10 @@ export async function run(ui: Widget) {
     const geometry = cloth!.mesh.geometry, index = geometry.getIndex()!.array;
     let longest = 0, longestAt = 0, failedAt = 0;
     const started = performance.now();
+    let running: Promise<void> = Promise.resolve();
     for (let f = 1; f <= frames && !failedAt; f++) {
-      await advance();
+      running = advance();
+      if (stepping >= drape.maxPending) await running; // as the demo runs: the next step starts before this one is back
       const p = geometry.getAttribute('position').array;
       let edge = 0;
       for (let t = 0; t < index.length; t += 3) {
@@ -1578,8 +1812,9 @@ export async function run(ui: Widget) {
       if (!(edge < 1e6)) failedAt = f;
       else if (edge > longest) { longest = edge; longestAt = f; }
     }
+    await running;
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, loadDance, actor, bladePath, cutDress, camera });
+  Object.assign(window, { raycaster, aim, drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, loadDance, actor, bladePath, cutDress, camera });
 }

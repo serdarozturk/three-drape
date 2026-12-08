@@ -74,3 +74,33 @@ export function cutAlong(vertexCount: number, faces: ArrayLike<number>, path: Ar
   }
   return { faces: out, source: Uint32Array.from(source) };
 }
+
+/**
+ * Put a new vertex on edges of a triangle mesh, so that a cut can pass between the vertices there
+ * are (see `cutAlong`, which follows edges). `edges` lists pairs of vertices, each pair an edge of
+ * the mesh and listed once. The vertex on pair `i` gets the number `vertexCount + i`, and each
+ * triangle on that edge becomes two. Returns the triangles; where a new vertex lies on its edge,
+ * and so its position, is the caller's to decide.
+ *
+ * Two new vertices on two sides of one triangle are joined by an edge afterwards, and so are a
+ * new vertex and the corner across from it: a line through a triangle can be followed along edges
+ * once the sides it crosses are split.
+ */
+export function splitEdges(vertexCount: number, faces: ArrayLike<number>, edges: ArrayLike<number>): Uint32Array {
+  const out: number[] = Array.from(faces);
+  for (let i = 0; 2 * i + 1 < edges.length; i++) {
+    const a = edges[2 * i], b = edges[2 * i + 1], added = vertexCount + i;
+    const count = out.length;
+    for (let f = 0; f < count; f += 3) {
+      for (let k = 0; k < 3; k++) {
+        const x = out[f + k], y = out[f + ((k + 1) % 3)], z = out[f + ((k + 2) % 3)];
+        if (!((x === a && y === b) || (x === b && y === a))) continue;
+        // (x, y, z) becomes (x, added, z) and (added, y, z): the same way round.
+        out[f] = x; out[f + 1] = added; out[f + 2] = z;
+        out.push(added, y, z);
+        break;
+      }
+    }
+  }
+  return Uint32Array.from(out);
+}

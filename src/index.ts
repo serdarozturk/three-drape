@@ -14,7 +14,7 @@ export type { Material, SolverParams } from './types';
 export type { OptimizerWeights } from './weights';
 export { loadWeights, parseWeights } from './weights';
 export { SmoothSurface } from './smooth';
-export { cutAlong } from './cut';
+export { cutAlong, splitEdges } from './cut';
 export { layerGarments } from './layers';
 
 export interface DrapeOptions {
@@ -392,7 +392,15 @@ export class Drape {
   lastStepMs = 0;
   /** Substeps the last `step()` ran. */
   lastSubsteps = 0;
-  private pending: Promise<void> | null = null;
+  /**
+   * How many `step()` calls may be under way at once. A step is submitted to the GPU in full when
+   * it is called and its positions come back some milliseconds after the GPU is done, so with two
+   * the next step is computed while the last one is on its way back. Results are written into the
+   * meshes in order. Set it to 1 to have every step finish before the next one starts.
+   */
+  maxPending = 2;
+  private pending: Promise<void> = Promise.resolve();
+  private pendingCount = 0;
 
   private constructor(
     readonly backend: 'webgpu' | 'cpu',
@@ -598,14 +606,14 @@ export class Drape {
 
   /**
    * Advance the simulation by `seconds` (default: one substep) and write the result into the meshes.
-   * Safe to call every frame without awaiting: while a step is still running, further calls are
-   * ignored and return the running step's promise.
+   * Safe to call every frame without awaiting: with `maxPending` steps still under way, further
+   * calls are ignored and return the promise of the last one. The substeps are submitted before
+   * this returns; the promise resolves when the positions have been written.
    */
   step(seconds: number = this.params.dt): Promise<void> {
-    if (this.pending) return this.pending;
+    if (this.pendingCount >= Math.max(1, this.maxPending)) return this.pending;
     const started = performance.now();
     const substeps = Math.max(1, Math.min(this.maxSubsteps, Math.round(seconds / this.params.dt)));
-    // Collider poses are sampled now; the substeps themselves may run after this call returns.
     const colliders = Array.from({ length: substeps }, (_, s) =>
       this.colliders.map((collider) => this.colliderData(collider, (s + 1) / substeps, substeps)));
     for (const collider of this.colliders) {
@@ -619,19 +627,26 @@ export class Drape {
     const cloths = [...this.cloths];
     const pins = cloths.map((cloth) => cloth.pinFrames(substeps));
     const params = { ...this.params };
-    this.pending = (async () => {
-      for (let s = 0; s < substeps; s++) {
-        for (const [c, cloth] of cloths.entries()) {
-          if (pins[c]) cloth.solver.setPinTargets(pins[c]![s]);
-          const own = cloth.contactRadius === undefined ? params : { ...params, contactRadius: cloth.contactRadius };
-          await cloth.solver.step(own, cloth.material, colliders[s], frames?.[s]);
-        }
+    for (let s = 0; s < substeps; s++) {
+      for (const [c, cloth] of cloths.entries()) {
+        if (pins[c]) cloth.solver.setPinTargets(pins[c]![s]);
+        const own = cloth.contactRadius === undefined ? params : { ...params, contactRadius: cloth.contactRadius };
+        cloth.solver.step(own, cloth.material, colliders[s], frames?.[s]);
       }
-      await Promise.all(cloths.map(async (cloth) => cloth.write(await cloth.solver.readPositions())));
+    }
+    // Asked for now, so that they hold this step's result whatever is submitted after it.
+    const reads = cloths.map((cloth) => cloth.solver.readPositions());
+    const before = this.pending;
+    this.pendingCount++;
+    this.pending = (async () => {
+      await before.catch(() => undefined); // results are written in the order of the steps
+      const positions = await Promise.all(reads);
+      // A cloth taken off while this step was under way has no mesh to write to any more.
+      cloths.forEach((cloth, c) => this.cloths.includes(cloth) && cloth.write(positions[c]));
       this.lastStepMs = performance.now() - started;
       this.lastSubsteps = substeps;
     })().finally(() => {
-      this.pending = null;
+      this.pendingCount--;
     });
     return this.pending;
   }

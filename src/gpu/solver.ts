@@ -195,8 +195,13 @@ export class GpuSolver implements SolverBackend {
   private travel: number | undefined;
   private lastRead: Float32Array | null = null;
   private stepsSinceRead = 0;
-  private cached: Float32Array | null = null;
-  private generation = 0;
+  /** The readback of the state as it is now, if one was asked for: finished or still under way. */
+  private latest: Promise<Float32Array> | null = null;
+  /** Staging buffers not in use. A readback takes one, so several can be under way at once. */
+  private staging: GPUBuffer[] = [];
+  private stagingMade: GPUBuffer[] = [];
+  /** Counts resets: a readback begun before one says nothing about the cloth after it. */
+  private epoch = 0;
   private paramsData = new ArrayBuffer(PARAMS_BYTES);
   private vstatic: Float32Array;
   private adjacencyOffsets: number[];
@@ -294,8 +299,6 @@ export class GpuSolver implements SolverBackend {
     create('pool', POOL_BINS * 24 * 16);
     create('pooled', 24 * 16);
     create('scaleHidden', 24 * 16);
-    // Positions, then `cinfo`.
-    create('readback', vec4Bytes + 32, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     const layout = (this.layout = contactLayout(model, this.adjacencyOffsets[6], this.adjacencyOffsets[7]));
     const { rows } = layout;
     create('edges', edgeCount ? model.edges : 8);
@@ -528,16 +531,17 @@ export class GpuSolver implements SolverBackend {
       settings.radius, 1 / ((settings.radius + 0.5 * longest) * 1.001), 1 / ((settings.radius + longest) * 1.001),
       settings.rings,
       frame?.start ?? 0, frame?.end ?? 0, frame ? bodyReach(params.contactRadius, frame.travel, frame.body.maxMargin) : 0, frame ? 2 - this.bodyLatest : 0,
+      params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, 0, 0, 0,
     ], 8);
     u.set([
       model.vertexCount, model.faceCount, model.hingeCount, colliders.length, ...this.adjacencyOffsets.slice(0, 6),
       params.selfContact ? 1 : 0, this.rowCapacity,
-    ], 32);
+    ], 36);
     for (let c = 0; c < MAX_COLLIDERS; c++) {
       const collider = colliders[c];
       f.set(collider
         ? [...collider.a, collider.r, ...collider.motion, collider.kind]
-        : [0, 0, 0, 0, 0, 0, 0, ColliderKind.None], 44 + 8 * c);
+        : [0, 0, 0, 0, 0, 0, 0, ColliderKind.None], 48 + 8 * c);
     }
     this.device.queue.writeBuffer(this.buffers.params, 0, this.paramsData);
   }
@@ -588,35 +592,50 @@ export class GpuSolver implements SolverBackend {
     run(this.smooth);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
-    this.cached = null;
-    this.generation++;
+    this.latest = null;
     this.stepsSinceRead++;
   }
 
+  /**
+   * The positions as of the last submitted substep. The copy is queued right away, so substeps
+   * submitted after this call do not show in the result, and need not wait for it: a caller may
+   * step on while the result is on its way. Results arrive in the order they were asked for.
+   */
   readPositions(): Promise<Float32Array> {
-    if (this.cached) return Promise.resolve(this.cached);
+    if (this.latest) return this.latest;
+    const { pos, cinfo } = this.buffers;
+    const bytes = this.vertexCount * 16;
+    let staging = this.staging.pop();
+    if (!staging) {
+      // Positions, then `cinfo`.
+      staging = this.device.createBuffer({ size: bytes + 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      this.stagingMade.push(staging);
+    }
+    const buffer = staging;
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(pos, 0, buffer, 0, bytes);
+    encoder.copyBufferToBuffer(cinfo, 0, buffer, bytes, 32);
+    this.device.queue.submit([encoder.finish()]);
+    const steps = this.stepsSinceRead, epoch = this.epoch;
+    this.stepsSinceRead = 0;
+    const mapped = buffer.mapAsync(GPUMapMode.READ);
     const read = this.readChain.then(async () => {
-      if (this.cached) return this.cached;
-      const generation = this.generation;
-      const { pos, readback, cinfo } = this.buffers;
-      const bytes = this.vertexCount * 16;
-      const encoder = this.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(pos, 0, readback, 0, bytes);
-      encoder.copyBufferToBuffer(cinfo, 0, readback, bytes, 32);
-      this.device.queue.submit([encoder.finish()]);
-      await readback.mapAsync(GPUMapMode.READ);
-      const range = readback.getMappedRange();
-      const mapped = new Float32Array(range, 0, this.vertexCount * 4);
+      await mapped;
+      const range = buffer.getMappedRange();
+      const data = new Float32Array(range, 0, this.vertexCount * 4);
       const info = new Uint32Array(range, bytes, 8);
-      this.wanted = info[3];
-      this.longestRow = info[4];
+      const wanted = info[3], longestRow = info[4];
       const out = new Float32Array(this.vertexCount * 3);
       for (let v = 0; v < this.vertexCount; v++) {
-        out[3 * v] = mapped[4 * v];
-        out[3 * v + 1] = mapped[4 * v + 1];
-        out[3 * v + 2] = mapped[4 * v + 2];
+        out[3 * v] = data[4 * v];
+        out[3 * v + 1] = data[4 * v + 1];
+        out[3 * v + 2] = data[4 * v + 2];
       }
-      readback.unmap();
+      buffer.unmap();
+      this.staging.push(buffer);
+      if (epoch !== this.epoch) return out;
+      this.wanted = wanted;
+      this.longestRow = longestRow;
       const { edges } = this.model;
       let longest = 0;
       for (let e = 0; e < edges.length; e += 2) {
@@ -624,21 +643,19 @@ export class GpuSolver implements SolverBackend {
         longest = Math.max(longest, (out[a] - out[b]) ** 2 + (out[a + 1] - out[b + 1]) ** 2 + (out[a + 2] - out[b + 2]) ** 2);
       }
       this.longestSeen = Math.sqrt(longest);
-      if (this.lastRead && this.stepsSinceRead > 0) {
+      if (this.lastRead && steps > 0) {
         let moved = 0;
         const last = this.lastRead;
         for (let i = 0; i < out.length; i += 3) {
           moved = Math.max(moved, (out[i] - last[i]) ** 2 + (out[i + 1] - last[i + 1]) ** 2 + (out[i + 2] - last[i + 2]) ** 2);
         }
-        this.travel = Math.sqrt(moved) / this.stepsSinceRead;
+        this.travel = Math.sqrt(moved) / steps;
       }
       this.lastRead = out;
-      this.stepsSinceRead = 0;
-      if (generation === this.generation) this.cached = out;
       return out;
     });
     this.readChain = read.catch(() => undefined);
-    return read;
+    return (this.latest = read);
   }
 
   setPinTargets(targets: Float32Array) {
@@ -650,7 +667,10 @@ export class GpuSolver implements SolverBackend {
     const { queue } = this.device;
     const zeros = new Float32Array(this.vertexCount * 4);
     queue.writeBuffer(this.buffers.pos, 0, toVec4(positions) as GPUAllowSharedBufferSource);
-    queue.writeBuffer(this.buffers.vel, 0, (velocities ? toVec4(velocities) : zeros) as GPUAllowSharedBufferSource);
+    // w: the velocity before, along gravity. Given velocities count as steady (gravity taken to point down).
+    const given = velocities ? toVec4(velocities) : null;
+    if (given) for (let i = 0; i < given.length; i += 4) given[i + 3] = -given[i + 1];
+    queue.writeBuffer(this.buffers.vel, 0, (given ?? zeros) as GPUAllowSharedBufferSource);
     for (const name of ['lastGradient', 'lastUpdate']) queue.writeBuffer(this.buffers[name], 0, zeros);
     this.setPinTargets(positions);
     this.writeLogScale();
@@ -659,13 +679,13 @@ export class GpuSolver implements SolverBackend {
     this.travel = undefined;
     this.lastRead = null;
     this.stepsSinceRead = 0;
-    this.cached = null;
-    this.generation++;
+    this.latest = null;
+    this.epoch++;
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const buffer of Object.values(this.buffers)) buffer.destroy();
+    for (const buffer of [...Object.values(this.buffers), ...this.stagingMade]) buffer.destroy();
   }
 }

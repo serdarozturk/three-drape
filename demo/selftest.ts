@@ -65,7 +65,9 @@ export async function run() {
     //    gradient is almost zero, so float32 rounding alone decides the optimizer's direction.
     const model = grid(15, 0.5, 0.4005, true);
     const start = Float32Array.from(model.rest, (v, i) => v + 0.002 * Math.sin(i * 1.7));
-    const params = { ...DEFAULT_PARAMS, dt: 1 / 120, iterations: 4, wind: [1.5, 0, 0.5] as [number, number, number], damping: 0.5, velocitySmoothing: 0.2 };
+    // The query radius is given: the automatic one follows the cloth's speed, which the two backends
+    // measure differently (the GPU from its readbacks), and the budget of a step follows the radius.
+    const params = { ...DEFAULT_PARAMS, adaptiveStart: true, selfContactQueryRadius: 0.02, dt: 1 / 120, iterations: 4, wind: [1.5, 0, 0.5] as [number, number, number], damping: 0.5, velocitySmoothing: 0.2 };
     for (const half of precisions) {
     const cpu = new CpuSolver(model, weights, start);
     const gpu = await GpuSolver.create(device, model, weights, start, half);
@@ -122,7 +124,7 @@ export async function run() {
       const layered = buildModel(rest, faces);
       const floor: ColliderData[] = [{ kind: ColliderKind.Plane, a: [0, 1, 0], r: 0.298, motion: [0, 0, 0] }];
       const wrinkled = Float32Array.from(rest, (v, i) => (i >= 3 * count && i % 3 === 1 ? v + 0.0004 * Math.sin(i * 1.3) : v));
-      const contactParams = { ...DEFAULT_PARAMS, iterations: 4 };
+      const contactParams = { ...DEFAULT_PARAMS, selfContactQueryRadius: 0.02, iterations: 4 };
       for (const half of precisions) {
       const cpu2 = new CpuSolver(layered, weights, wrinkled);
       const gpu2 = await GpuSolver.create(device, layered, weights, wrinkled, half);

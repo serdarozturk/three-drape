@@ -419,6 +419,8 @@ export class CpuSolver implements SolverBackend {
   readonly vertexCount: number;
   positions: Float64Array;
   velocity: Float64Array;
+  /** Per vertex, the velocity before the current one, along gravity (for the adaptive start). */
+  private before: Float64Array;
   history: History;
   readonly contacts: ContactTracker;
   private meanEdge: number;
@@ -430,6 +432,7 @@ export class CpuSolver implements SolverBackend {
     this.meanEdge = edgeLengths(model).mean;
     this.positions = Float64Array.from(positions);
     this.velocity = new Float64Array(positions.length);
+    this.before = new Float64Array(model.vertexCount);
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(model.vertexCount, weights.initialScale);
   }
@@ -469,6 +472,17 @@ export class CpuSolver implements SolverBackend {
       }
     }
     const start = Float64Array.from(inertial);
+    const pull = Math.hypot(...params.gravity);
+    if (params.adaptiveStart && pull > 0) {
+      // As far along gravity as the vertex gained speed that way in the last substep (see types.ts).
+      const down = params.gravity.map((g) => g / pull), most = pull * params.dt * params.dt;
+      for (let v = 0; v < n; v++) {
+        if (model.pinned[v]) continue;
+        const now = this.velocity[3 * v] * down[0] + this.velocity[3 * v + 1] * down[1] + this.velocity[3 * v + 2] * down[2];
+        const fall = Math.min(Math.max((now - this.before[v]) * params.dt, 0), most);
+        for (let c = 0; c < 3; c++) start[3 * v + c] += fall * down[c];
+      }
+    }
     const candidate = dat ? dat.truncate(start, this.positions) : start;
     const gradient = new Float64Array(n * 3);
     const input: EnergyInputs = {
@@ -511,6 +525,14 @@ export class CpuSolver implements SolverBackend {
       rawVelocity[i] = (candidate[i] - this.positions[i]) / params.dt;
       this.positions[i] = candidate[i];
     }
+    {
+      const pull = Math.hypot(...params.gravity);
+      for (let v = 0; v < n; v++) {
+        this.before[v] = pull > 0
+          ? (this.velocity[3 * v] * params.gravity[0] + this.velocity[3 * v + 1] * params.gravity[1] + this.velocity[3 * v + 2] * params.gravity[2]) / pull
+          : 0;
+      }
+    }
     // Blend each free vertex's velocity toward the mean of its graph neighbours (itself included).
     const blend = params.velocitySmoothing;
     for (let v = 0; v < n; v++) {
@@ -543,6 +565,8 @@ export class CpuSolver implements SolverBackend {
   reset(positions: Float32Array, velocities?: Float32Array) {
     this.positions = Float64Array.from(positions);
     this.velocity = velocities ? Float64Array.from(velocities) : new Float64Array(positions.length);
+    // Given velocities count as steady: no gain yet (gravity is taken to point down here).
+    this.before = Float64Array.from({ length: this.model.vertexCount }, (_, v) => -this.velocity[3 * v + 1]);
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(this.model.vertexCount, this.weights.initialScale);
     this.contacts.reset();

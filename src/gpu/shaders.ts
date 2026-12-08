@@ -13,7 +13,7 @@ import { DIVERGENCE_GUARD, MIN_LOG_SCALE } from '../types';
 export const WORKGROUP = 64;
 export const STAT_PARTS = 256;
 export const POOL_BINS = 64;
-export const PARAMS_BYTES = 176 + 8 * 32;
+export const PARAMS_BYTES = 192 + 8 * 32;
 
 export const PARAMS = /* wgsl */ `
 struct Collider {
@@ -30,6 +30,7 @@ struct Params {
   queryRadius: f32, cellFace: f32, cellEdge: f32, rings: f32, // cell*: 1 / cell size of the contact grids
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
+  fallStep: f32, spare0: f32, spare1: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0
   vertexCount: u32, faceCount: u32, hingeCount: u32, colliderCount: u32,
   vfOffsets: u32, vhOffsets: u32, nbOffsets: u32, vfList: u32,
   vhList: u32, nbList: u32, contact: u32, rowCapacity: u32, // cloth-cloth contact: on, slots per row of the pair scratch
@@ -47,7 +48,7 @@ struct Hinge { idx: vec4u, len: vec4f }
 
 export const prepareShader = PARAMS + ELEMENTS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> pos: array<vec4f>;
-@group(0) @binding(2) var<storage, read> vel: array<vec4f>;
+@group(0) @binding(2) var<storage, read> vel: array<vec4f>; // w: the velocity before it, along gravity
 @group(0) @binding(3) var<storage, read> vstatic: array<vec4f>;
 @group(0) @binding(4) var<storage, read> adj: array<u32>;
 @group(0) @binding(5) var<storage, read> faces: array<Face>;
@@ -92,7 +93,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   inertial[i] = vec4f(goal, 0.0);
-  proposed[i] = vec4f(goal, 0.0); // the truncate stage turns this into the first candidate
+  // The adaptive start: as far along gravity as the vertex gained speed that way in the last substep.
+  var first = goal;
+  let pull = length(params.gravity.xyz);
+  if (params.fallStep > 0.0 && pull > 0.0 && pin.w < 0.5) {
+    let down = params.gravity.xyz / pull;
+    first += clamp((dot(vel[i].xyz, down) - vel[i].w) * params.dt, 0.0, params.fallStep) * down;
+  }
+  proposed[i] = vec4f(first, 0.0); // the truncate stage turns this into the first candidate
 }
 `;
 
@@ -661,6 +669,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     mean /= f32(max(end - begin, 1u));
     v += params.gravity.w * (mean - v);
   }
-  vel[i] = vec4f(v, 0.0);
+  // w keeps the velocity this one replaces, along gravity (see the adaptive start in prepare).
+  let pull = length(params.gravity.xyz);
+  var before = 0.0;
+  if (pull > 0.0) { before = dot(vel[i].xyz, params.gravity.xyz / pull); }
+  vel[i] = vec4f(v, before);
 }
 `;
