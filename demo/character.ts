@@ -1626,11 +1626,24 @@ export async function run(ui: Widget) {
   });
   stage.addEventListener('pointerleave', () => (engaged = false));
   stage.addEventListener('wheel', (event) => (controls.enableZoom = engaged || event.ctrlKey), { capture: true });
+  // The buttons glide to the new distance, as the wheel does, and do not jump there. Pressed again
+  // on the way, the glide goes on to the further distance.
+  let zoomTo = 0, zooming = 0;
   const zoomBy = (factor: number) => {
-    const offset = camera.position.clone().sub(controls.target);
-    offset.setLength(THREE.MathUtils.clamp(offset.length() * factor, controls.minDistance, controls.maxDistance));
-    camera.position.copy(controls.target).add(offset);
-    controls.update();
+    const distance = () => camera.position.distanceTo(controls.target);
+    zoomTo = THREE.MathUtils.clamp((zooming ? zoomTo : distance()) * factor, controls.minDistance, controls.maxDistance);
+    if (zooming) return;
+    let last = performance.now();
+    const glide = (now: number) => {
+      // A fixed part of what is left in every moment: fast at first, then easing out.
+      const part = 1 - Math.exp(-(now - last) / 90);
+      last = now;
+      const from = distance(), to = Math.abs(zoomTo - from) < 0.002 ? zoomTo : from + (zoomTo - from) * part;
+      camera.position.sub(controls.target).setLength(to).add(controls.target);
+      controls.update();
+      zooming = to === zoomTo ? 0 : requestAnimationFrame(glide);
+    };
+    zooming = requestAnimationFrame(glide);
   };
   // In a corner of the scene: a note that it is 3D and can be turned, and the zoom buttons.
   const guide = document.createElement('div');
