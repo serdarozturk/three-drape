@@ -280,6 +280,17 @@ const COLLIDER_MARGIN = 1.3;
  * pairs (1 = skip only pairs that share a vertex) and a fold cannot pass through its own
  * neighbours. On a fine mesh they would always be in contact, so the reference's two rings apply.
  */
+/**
+ * The largest log step scale the optimizer may carry on to its next iteration (the reference's
+ * `max_log_scale`): the distance Divide and Truncate lets a vertex move in a substep. A larger
+ * scale moves nothing further and only feeds on itself. Without cloth-cloth contact nothing
+ * truncates, and the allowance of the full automatic query radius is taken.
+ */
+export function stepScaleCap(selfContact: boolean, budget: number, meanEdge: number, queryRadius: number,
+                             contactRadius: number) {
+  return Math.log(selfContact ? budget : contactSettings(meanEdge, queryRadius, contactRadius).budget);
+}
+
 export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number,
                                 colliders: ColliderData[] = [], travel?: number, dt = 1 / 300) {
   let radius = queryRadius;

@@ -30,7 +30,7 @@ struct Params {
   queryRadius: f32, cellFace: f32, cellEdge: f32, rings: f32, // cell*: 1 / cell size of the contact grids
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
-  fallStep: f32, stick: f32, spare1: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick
+  fallStep: f32, stick: f32, maxLogScale: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick; maxLogScale: see stepScaleCap
   vertexCount: u32, faceCount: u32, hingeCount: u32, colliderCount: u32,
   vfOffsets: u32, vhOffsets: u32, nbOffsets: u32, vfList: u32,
   vhList: u32, nbList: u32, contact: u32, rowCapacity: u32, // cloth-cloth contact: on, slots per row of the pair scratch
@@ -582,7 +582,11 @@ fn main(@builtin(local_invocation_id) lid: vec3u) {
 }
 `;
 
-/** Scale head, stage 3: advance the shared log step scale (glob[1].xyz). */
+/**
+ * Scale head, stage 3: advance the shared log step scale. glob[3].xyz is the scale this
+ * iteration's update is made with; glob[1].xyz, which the next iteration starts from, is at most
+ * params.maxLogScale.
+ */
 export const scaleShader = (o: WeightOffsets) => PARAMS + ACTIVATIONS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> hidden: array<vec4f>;
 @group(0) @binding(2) var<storage, read> vecs: array<vec4f>;
@@ -596,7 +600,9 @@ fn main() {
     acc += vec3f(dot(vecs[${o.vecs.s2}u + k], xk), dot(vecs[${o.vecs.s2 + 24}u + k], xk), dot(vecs[${o.vecs.s2 + 48}u + k], xk));
   }
   let controller = 2.0 * safeTanh(acc * 0.5) - 1.0;
-  glob[1] = vec4f(max(glob[1].xyz + controller, vec3f(${MIN_LOG_SCALE}.0)), 0.0);
+  let scale = max(glob[1].xyz + controller, vec3f(${MIN_LOG_SCALE}.0));
+  glob[3] = vec4f(scale, 0.0);
+  glob[1] = vec4f(min(scale, vec3f(params.maxLogScale)), 0.0);
 }
 `;
 
@@ -618,7 +624,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.vertexCount) { return; }
   let pin = vstatic[2u * i];
-  var after = cand[i].xyz + exp(glob[1].xyz) * direction[i].xyz;
+  var after = cand[i].xyz + exp(glob[3].xyz) * direction[i].xyz;
   if (pin.w > 0.5) { after = pin.xyz; }
   proposed[i] = vec4f(after, 0.0);
   lastGradient[i] = raw[i];

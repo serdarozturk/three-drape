@@ -403,3 +403,32 @@ skirt for a frame in the run, because only cloth vertices collide.
   backends; without cloth-cloth contact it falls through.
 - The complete reference solver (Warp energies, Triton network, CUDA graphs) needs Linux and an
   NVIDIA GPU and was not run, so there is no end-to-end comparison of trajectories against it.
+
+## The reference's training release (2026-12-08)
+
+The reference's commit 5f9e94f released its training code. Two things in it concern this port.
+
+It caps the step scale: what an iteration hands on to the next is at most `log(0.5 gamma query
+radius)`, the distance Divide and Truncate allows a vertex in a substep, "to prevent runaway scale
+feedback". That is the failure the divergence guard was written for (see "Stability"), so the cap
+is ported to both solvers (`stepScaleCap`); without cloth-cloth contact, where nothing truncates,
+it takes the allowance of the full automatic query radius. The tests and the GPU/CPU comparison
+give the same numbers with it, so nothing measured here reaches the cap; it is a second guard, not
+a fix for anything seen.
+
+It also added a second checkpoint, `2026-12-08.pt`: the same network (width 96, depth 1, 113 574
+weights), trained anew. Converted and run side by side with the one shipped (`?weights=`), one run
+each:
+
+| | 2026-12-05 (shipped) | 2026-12-08 |
+| --- | --- | --- |
+| three sheets, 15 s after the drop (rms speed) | 0.009 mm/s | 0.016 mm/s |
+| three sheets, edge lengths at rest | 32.5 to 57.7 mm | 34.1 to 57.4 mm |
+| dress, run, 360 frames (longest edge) | 9.6 cm | 9.1 cm |
+| dress, walk, 240 frames | 9.7 cm | 10.4 cm |
+| dress and shirt, run, 360 frames | 8.6 cm | 8.7 cm |
+| time per frame | the same | the same |
+
+No difference beyond what two runs of the same weights give, so the shipped weights stay. The
+converter no longer needs PyTorch (it reads the zip and the pickle itself and executes nothing
+from them); its output for `2026-12-05.pt` is byte for byte the shipped file.

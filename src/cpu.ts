@@ -6,7 +6,7 @@
  */
 import type { ClothModel } from './model';
 import type { OptimizerWeights } from './weights';
-import { ContactTracker, contactSettings, edgeLengths } from './contact';
+import { ContactTracker, contactSettings, edgeLengths, stepScaleCap } from './contact';
 import { BODY_RESTING, BODY_START_GAP, bodyReach, queryBody, type BodyFrame } from './body';
 import { ColliderKind, DIVERGENCE_GUARD, MIN_LOG_SCALE, type ColliderData, type Material, type SolverBackend, type SolverParams } from './types';
 
@@ -300,9 +300,13 @@ function layerNorm(gamma: Float64Array, beta: Float64Array, input: Float64Array,
   for (let k = 0; k < W; k++) output[outOffset + k] = (input[inOffset + k] - mean) * inv * gamma[k] + beta[k];
 }
 
-/** LearnedOptimizer.forward for batch size 1. Mutates `history`; returns the per-vertex update. */
+/**
+ * LearnedOptimizer.forward for batch size 1. Mutates `history`; returns the per-vertex update.
+ * The update is made with the scale the network asks for; what `history` carries on to the next
+ * call is at most `maxLogScale` (see `stepScaleCap`).
+ */
 export function networkUpdate(weights: OptimizerWeights, model: ClothModel, gradient: Float64Array,
-                              history: History): Float64Array {
+                              history: History, maxLogScale = Infinity): Float64Array {
   const t = (name: string) => widen(weights, name);
   const n = model.vertexCount;
   const raw = new Float64Array(gradient);
@@ -377,6 +381,7 @@ export function networkUpdate(weights: OptimizerWeights, model: ClothModel, grad
     history.logScale[c] = Math.max(history.logScale[c] + 2 * Math.tanh(controller[c] / 2) - 1, MIN_LOG_SCALE);
     const stepScale = Math.exp(history.logScale[c]);
     for (let v = 0; v < n; v++) update[3 * v + c] = stepScale * direction[3 * v + c];
+    history.logScale[c] = Math.min(history.logScale[c], maxLogScale);
   }
   history.lastGradient = raw;
   history.lastUpdate = update;
@@ -454,6 +459,7 @@ export class CpuSolver implements SolverBackend {
     // Contact pairs are detected at the start of every substep, as the WebGPU solver does (the
     // reference instead re-detects whenever a vertex uses up its budget, even mid-substep).
     let contacts: ContactTracker | undefined;
+    let budget = 0;
     if (params.selfContact) {
       contacts = this.contacts;
       let fastest = 0;
@@ -461,6 +467,7 @@ export class CpuSolver implements SolverBackend {
       const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
         fastest * params.dt, params.dt);
       contacts.rings = settings.rings;
+      budget = settings.budget;
       contacts.detect(this.positions, settings.radius, !!params.frictionStick && params.selfContactStiffness !== 0);
     } else {
       this.contacts.reset();
@@ -491,6 +498,7 @@ export class CpuSolver implements SolverBackend {
     }
     const candidate = dat ? dat.truncate(start, this.positions) : start;
     const gradient = new Float64Array(n * 3);
+    const maxLogScale = stepScaleCap(params.selfContact, budget, this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius);
     const input: EnergyInputs = {
       model, params, material, colliders, x: candidate, inertial, current: this.positions, contacts,
       body, carried: params.frictionStick ? this.carried : undefined,
@@ -508,7 +516,7 @@ export class CpuSolver implements SolverBackend {
         smallest = last;
         kept = Float64Array.from(candidate);
       }
-      const update = networkUpdate(this.weights, model, gradient, this.history);
+      const update = networkUpdate(this.weights, model, gradient, this.history, maxLogScale);
       const proposed = new Float64Array(n * 3);
       for (let v = 0; v < n; v++) {
         for (let c = 0; c < 3; c++) {

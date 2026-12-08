@@ -269,7 +269,9 @@ work is in [docs/notes.md](docs/notes.md).
   target of the step. It also acts in still air (`windDrag` with no wind is air resistance).
 - The divergence guard (see "Stability") and moving the step's target out of mesh colliders are
   additions.
-- The step scale has the floor the reference got in its commit d858433 (`MIN_LOG_SCALE`).
+- The step scale has the floor the reference got in its commit d858433 (`MIN_LOG_SCALE`) and the
+  cap it got in 5f9e94f: what an iteration hands on to the next is at most the distance Divide and
+  Truncate allows a vertex per substep.
 - The contact rules for cloth between two parts of a collider (start-pose query, resting, opposed
   surfaces), per-vertex margins and `placeColliders` are additions, as is everything in
   `demo/character.ts` (the dress, the mitten hands, the hand clearance).
@@ -277,7 +279,8 @@ work is in [docs/notes.md](docs/notes.md).
 ## Weights
 
 `public/nedo-weights.bin` is the reference checkpoint `checkpoints/2026-12-05.pt` converted with
-`tools/convert_checkpoint.py` (needs PyTorch), unchanged apart from the file format.
+`tools/convert_checkpoint.py`, unchanged apart from the file format. `?weights=<file in public/>`
+loads another file in either demo.
 
 ## Credits and license
 

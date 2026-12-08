@@ -1,6 +1,6 @@
 import type { ClothModel } from '../model';
 import type { OptimizerWeights } from '../weights';
-import { contactSettings, edgeLengths } from '../contact';
+import { contactSettings, edgeLengths, stepScaleCap } from '../contact';
 import { bodyReach, type BodyFrame, type BodyMesh } from '../body';
 import { bodyQueryShader } from './bodyShaders';
 import {
@@ -292,7 +292,7 @@ export class GpuSolver implements SolverBackend {
     create('adj', adjacency);
     create('elem', (2 * model.faceCount + 4 * model.hingeCount) * 16);
     create('stat', STAT_PARTS * 16);
-    create('glob', new Float32Array(12));
+    create('glob', new Float32Array(16));
     create('best', vec4Bytes);
     create('mats', half ? toHalf(packed.mats) : packed.mats);
     create('vecs', packed.vecs);
@@ -547,7 +547,8 @@ export class GpuSolver implements SolverBackend {
       settings.radius, 1 / ((settings.radius + 0.5 * longest) * 1.001), 1 / ((settings.radius + longest) * 1.001),
       settings.rings,
       frame?.start ?? 0, frame?.end ?? 0, frame ? bodyReach(params.contactRadius, frame.travel, frame.body.maxMargin) : 0, frame ? 2 - this.bodyLatest : 0,
-      params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, params.frictionStick ? 1 : 0, 0, 0,
+      params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, params.frictionStick ? 1 : 0,
+      stepScaleCap(params.selfContact, settings.budget, this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius), 0,
     ], 8);
     u.set([
       model.vertexCount, model.faceCount, model.hingeCount, colliders.length, ...this.adjacencyOffsets.slice(0, 6),

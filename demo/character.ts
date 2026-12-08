@@ -425,7 +425,7 @@ export async function run(ui: Widget) {
   try {
     [drape, gltf] = await Promise.all([
       Drape.create({
-        weights: new URL(`${assets}nedo-weights.bin`, location.href),
+        weights: new URL(`${assets}${query.get('weights') ?? 'nedo-weights.bin'}`, location.href), // `?weights=` picks another file in public/
         backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
         // Air drag matters here: without it a kicked hem flies up over the character's back.
         // Cloth-cloth contact is off and has no switch here (`?contact=1` turns it on): it slows the
