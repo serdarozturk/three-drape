@@ -90,6 +90,16 @@ export interface SolverParams {
    * contact pair that carries a slide; a pair keeps it for as long as it stays listed and touching.
    */
   frictionStick?: boolean;
+  /**
+   * The centre of every cloth triangle collides with mesh colliders as the vertices do, the force
+   * shared among its corners. It keeps a collider out of the middle of a triangle (a knee through
+   * stretched cloth, a hand between the vertices of a skirt blown onto it), at one more lookup per
+   * triangle. With the samples this much closer together the colliders need about half the
+   * margin they need without it, and should get no more: where two parts of a collider come
+   * closer than their margins, the cloth on one stands in the way of the other, which then
+   * pushes it along (see docs/notes.md).
+   */
+  triangleContact?: boolean;
 }
 
 export const DEFAULT_PARAMS: SolverParams = {

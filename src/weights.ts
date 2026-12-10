@@ -1,4 +1,8 @@
-/** Pretrained LearnedOptimizer weights (width 96, depth 1), as written by tools/convert_checkpoint.py. */
+/**
+ * LearnedOptimizer weights, as written by tools/convert_checkpoint.py. The pretrained network is 96
+ * wide; any width that is a multiple of 8 runs (the GPU works on four features at a time, two such
+ * groups per invocation), at depth 1.
+ */
 export interface OptimizerWeights {
   width: number;
   initialScale: number;
@@ -13,8 +17,8 @@ export function parseWeights(buffer: ArrayBuffer): OptimizerWeights {
   const headerLength = new DataView(buffer).getUint32(4, true);
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLength)));
   const floats = new Float32Array(buffer.slice(8 + headerLength));
-  if (header.config.width !== 96 || header.config.depth !== 1) {
-    throw new Error('three-drape: only the width-96, depth-1 network is supported');
+  if (!(header.config.width > 0) || header.config.width % 8 !== 0 || header.config.depth !== 1) {
+    throw new Error('three-drape: the network must have depth 1 and a width that is a multiple of 8');
   }
   const tensors: OptimizerWeights['tensors'] = {};
   for (const [name, info] of Object.entries<{ shape: number[]; offset: number }>(header.tensors)) {

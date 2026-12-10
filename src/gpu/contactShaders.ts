@@ -16,7 +16,7 @@
  * invocation per vertex" reading the rows it belongs to: its own, its triangles' and its edges'.
  */
 import type { ClothModel } from '../model';
-import { DAT_GAMMA, EDGE_EPS } from '../contact';
+import { DAT_GAMMA, EDGE_EPS, REFRESH_AT } from '../contact';
 import { HEALTHY, PARAMS, WORKGROUP } from './shaders';
 
 /** Rows per block of the prefix sum. */
@@ -767,8 +767,93 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
  * the inertial target; the iteration variant updates the candidate in place and records the applied
  * update for the optimizer.
  */
+/**
+ * Detecting again within a substep (see REFRESH in contact.ts). The truncation leaves in each
+ * candidate's fourth component whether that vertex reached its budget. `refreshShader` turns that
+ * into the workgroup counts of the stages that take a new snapshot and detect the pairs there:
+ * none when no vertex did, so those stages are in every substep's command list and cost next to
+ * nothing while the cloth stays within its budget. Three numbers per kind of stage, at REFRESH_ARGS.
+ */
+export const REFRESH_ARGS = { vertices: 0, clear: 12, rows: 24, blocks: 36, once: 48, pairs: 60 } as const;
+export const REFRESH_BYTES = 72;
+/** The workgroup counts of a detection that is to run, as `refreshShader` writes them. */
+export function refreshArgs(layout: ContactLayout): Uint32Array<ArrayBuffer> {
+  const groups = (count: number) => [Math.ceil(count / WORKGROUP), 1, 1];
+  return new Uint32Array([
+    ...groups(layout.vertexCount), ...groups(Math.max(layout.tables[0] + layout.tables[1], layout.rows)),
+    ...groups(layout.rows), ...groups(layout.blocks), 1, 1, 1, 0, 1, 1,
+  ]);
+}
+
+export const refreshShader = (layout: ContactLayout) => PARAMS + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> cand: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> args: array<u32>;
+
+var<workgroup> reached: atomic<u32>;
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(local_invocation_index) lid: u32) {
+  for (var i = lid; i < params.vertexCount; i += ${WORKGROUP}u) {
+    if (cand[i].w > 0.5) { atomicStore(&reached, 1u); break; }
+  }
+  workgroupBarrier();
+  if (lid != 0u) { return; }
+  let on = atomicLoad(&reached);
+  let full = array<u32, 5>(${[...refreshArgs(layout)].filter((_, i) => i % 3 === 0).slice(0, 5).map((v) => v + 'u').join(', ')});
+  for (var k = 0u; k < 6u; k++) {
+    var count = 0u;
+    if (k < 5u) { count = on * full[k]; }
+    args[3u * k] = count;
+    args[3u * k + 1u] = 1u;
+    args[3u * k + 2u] = 1u;
+  }
+}
+`;
+
+/** The per-pair stages of a detection that ran: as many workgroups as it found pairs for. */
+export const refreshPairsShader = /* wgsl */ `
+@group(0) @binding(1) var<storage, read> info: array<u32>;
+@group(0) @binding(2) var<storage, read_write> args: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+  args[${REFRESH_ARGS.pairs / 4}] = args[${REFRESH_ARGS.once / 4}] * info[0];
+}
+`;
+
+/** The snapshot: where the cloth is when its pairs are detected. */
+export const snapshotShader = PARAMS + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> cand: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> reference: array<vec4f>;
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= params.vertexCount) { return; }
+  reference[i] = vec4f(cand[i].xyz, 0.0);
+}
+`;
+
+/** Empty grids and row counts for the detection that follows. */
+export const gridClearShader = /* wgsl */ `
+@group(0) @binding(1) var<storage, read_write> heads: array<u32>;
+@group(0) @binding(2) var<storage, read_write> counts: array<u32>;
+
+@compute @workgroup_size(${WORKGROUP})
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i < arrayLength(&heads)) { heads[i] = 0u; }
+  if (i < arrayLength(&counts)) { counts[i] = 0u; }
+}
+`;
+
+/**
+ * Divide and Truncate: move the candidate toward `proposed` as far as is safe, short of the planes
+ * dividing each vertex from its listed pairs and within the budget of the snapshot. The fourth
+ * component of the result says whether the vertex reached its budget (see `refreshShader`).
+ */
 export const truncateShader = (layout: ContactLayout, prepare: boolean) => PARAMS + constants(layout) + /* wgsl */ `
-@group(0) @binding(1) var<storage, read> pos: array<vec4f>;
+@group(0) @binding(1) var<storage, read> reference: array<vec4f>;
 @group(0) @binding(2) var<storage, read> proposed: array<vec4f>;
 @group(0) @binding(3) var<storage, read> adj: array<u32>;
 @group(0) @binding(4) var<storage, read> rows: array<u32>;
@@ -781,13 +866,13 @@ ${prepare ? '' : `@group(0) @binding(7) var<storage, read_write> lastUpdate: arr
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.vertexCount) { return; }
-  let point = ${prepare ? 'pos' : 'cand'}[i].xyz;
+  let point = cand[i].xyz;
   var fraction = 1.0;
   if (params.contact > 0u && params.truncation > 0.5) {
     ${forEachPair('fraction = min(fraction, pairOut[2u * pair][corner]);')}
   }
   let direction = (proposed[i].xyz - point) * fraction;
-  let offset = point - pos[i].xyz;
+  let offset = point - reference[i].xyz;
   let radius = params.datBudget;
   let a = dot(direction, direction);
   var budget = 1.0;
@@ -800,7 +885,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     budget = clamp(root, 0.0, 1.0);
   }
   let moved = direction * budget;
-  cand[i] = vec4f(point + moved, 0.0);
+  var reached = 0.0;
+  if (budget < 1.0 || length(offset + moved) >= ${REFRESH_AT} * radius) { reached = 1.0; }
+  cand[i] = vec4f(point + moved, reached);
   ${prepare ? '' : `var applied = moved;
   if (vstatic[2u * i].w > 0.5) { applied = vec3f(0.0); }
   lastUpdate[i] = vec4f(applied, 0.0);`}

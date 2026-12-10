@@ -30,7 +30,7 @@ struct Params {
   queryRadius: f32, cellFace: f32, cellEdge: f32, rings: f32, // cell*: 1 / cell size of the contact grids
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
-  fallStep: f32, stick: f32, maxLogScale: f32, spare2: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick; maxLogScale: see stepScaleCap
+  fallStep: f32, stick: f32, maxLogScale: f32, triangles: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick; maxLogScale: see stepScaleCap; triangles: 1 with triangleContact
   vertexCount: u32, faceCount: u32, hingeCount: u32, colliderCount: u32,
   vfOffsets: u32, vhOffsets: u32, nbOffsets: u32, vfList: u32,
   vhList: u32, nbList: u32, contact: u32, rowCapacity: u32, // cloth-cloth contact: on, slots per row of the pair scratch
@@ -41,9 +41,29 @@ const TINY = 1.1754944e-38;
 const GUARD_BIG = 1e30; // stands for a gradient rms that is not known or not finite
 `;
 
-const ELEMENTS = /* wgsl */ `
+export const ELEMENTS = /* wgsl */ `
 struct Face { idx: vec4u, dm: vec4f, area: vec4f }
 struct Hinge { idx: vec4u, len: vec4f }
+`;
+
+const TOUCH = /* wgsl */ `
+/** Penalty and friction gradient of a point against the contact plane through \`point\`. */
+fn touch(x: vec3f, current: vec3f, point: vec3f, normal: vec3f, motion: vec3f, carried: vec3f) -> vec3f {
+  let gap = dot(x - point, normal);
+  let penetration = max(params.contactRadius - gap, 0.0);
+  let load = params.contactStiffness * (penetration / params.contactRadius) * penetration;
+  if (!(load > 0.0)) { return vec3f(0.0); }
+  var total = -load * normal;
+  let relative = x - current - motion + carried; // carried: the slide from the substeps before (frictionStick)
+  let tangent = relative - dot(relative, normal) * normal;
+  let slip = length(tangent);
+  let frictionLoad = params.friction * load;
+  let ratio = min(slip / params.frictionEpsilon, 1.0);
+  var derivative = frictionLoad;
+  if (slip < params.frictionEpsilon) { derivative = frictionLoad * ratio * (2.0 - ratio); }
+  if (slip > 0.0) { total += derivative * (tangent / slip); }
+  return total;
+}
 `;
 
 export const prepareShader = PARAMS + ELEMENTS + /* wgsl */ `
@@ -54,7 +74,21 @@ export const prepareShader = PARAMS + ELEMENTS + /* wgsl */ `
 @group(0) @binding(5) var<storage, read> faces: array<Face>;
 @group(0) @binding(6) var<storage, read_write> inertial: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> proposed: array<vec4f>;
-@group(0) @binding(8) var<storage, read> body: array<vec4f>; // per vertex: point + hit flag, normal, motion, carried slide
+// Per vertex, then per face (its centre): point + hit flag, normal, motion, carried slide (vertices only).
+@group(0) @binding(8) var<storage, read> body: array<vec4f>;
+
+/** A vertex's inertial target without the wind, out of the mesh collider. */
+fn plainGoal(v: u32) -> vec3f {
+  let pin = vstatic[2u * v];
+  if (pin.w > 0.5) { return pin.xyz; }
+  var goal = pos[v].xyz + params.dt * params.damping * vel[v].xyz;
+  let hit = body[4u * v];
+  if (hit.w > 0.5) {
+    let normal = body[4u * v + 1u].xyz;
+    goal += max(${BODY_START_GAP} * params.contactRadius - dot(goal - hit.xyz, normal), 0.0) * normal;
+  }
+  return goal;
+}
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -91,6 +125,29 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let normal = body[4u * i + 1u].xyz;
       goal += max(${BODY_START_GAP} * params.contactRadius - dot(goal - hit.xyz, normal), 0.0) * normal;
     }
+    // And so are triangles whose centre would start inside it: this corner moves by what the
+    // deepest of its triangles lacks. The other two corners are taken without the wind.
+    var most = 0.0;
+    var lift = vec3f(0.0);
+    let begin = adj[params.vfOffsets + i];
+    let end = adj[params.vfOffsets + i + 1u];
+    for (var e = begin; e < end; e++) {
+      let f = adj[params.vfList + e] >> 2u;
+      let plane = body[4u * (params.vertexCount + f)];
+      if (plane.w < 0.5) { continue; }
+      let normal = body[4u * (params.vertexCount + f) + 1u].xyz;
+      let idx = faces[f].idx;
+      var centre = vec3f(0.0);
+      for (var c = 0u; c < 3u; c++) {
+        if (idx[c] == i) { centre += goal; } else { centre += plainGoal(idx[c]); }
+      }
+      let lack = ${BODY_START_GAP} * params.contactRadius - dot(centre / 3.0 - plane.xyz, normal);
+      if (lack > most) {
+        most = lack;
+        lift = lack * normal;
+      }
+    }
+    goal += lift;
   }
   inertial[i] = vec4f(goal, 0.0);
   // The adaptive start: as far along gravity as the vertex gained speed that way in the last substep.
@@ -104,12 +161,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-/** Per-face membrane gradients (2 vec4 each) followed by per-hinge bending gradients (4 vec4 each). */
-export const elementShader = PARAMS + ELEMENTS + /* wgsl */ `
+/**
+ * Per-face membrane gradients (2 vec4 each), per-hinge bending gradients (4 vec4 each), then per
+ * face the gradient of its centre's contact with the mesh collider (1 vec4, shared by its corners).
+ */
+export const elementShader = PARAMS + ELEMENTS + TOUCH + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> cand: array<vec4f>;
 @group(0) @binding(2) var<storage, read> faces: array<Face>;
 @group(0) @binding(3) var<storage, read> hinges: array<Hinge>;
 @group(0) @binding(4) var<storage, read_write> elem: array<vec4f>;
+@group(0) @binding(5) var<storage, read> pos: array<vec4f>;
+@group(0) @binding(6) var<storage, read> body: array<vec4f>; // per vertex, then per face: point + hit flag, normal, motion
 
 fn normalDerivative(n: vec3f, len: f32, g: vec3f) -> vec3f {
   return (g - n * dot(n, g)) / len;
@@ -136,6 +198,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let p1 = area * (params.mu * f1 + 2.0 * derivative * cross(c, f0));
     elem[2u * idx] = vec4f(p0 * dm.x + p1 * dm.y, 0.0);
     elem[2u * idx + 1u] = vec4f(p0 * dm.z + p1 * dm.w, 0.0);
+    var contact = vec3f(0.0);
+    let row = 4u * (params.vertexCount + idx);
+    if (params.bodyOn > 0.5 && params.contactStiffness != 0.0 && body[row].w > 0.5) {
+      let centre = xi + (a + b) / 3.0;
+      let current = (pos[face.idx.x].xyz + pos[face.idx.y].xyz + pos[face.idx.z].xyz) / 3.0;
+      contact = touch(centre, current, body[row].xyz, body[row + 1u].xyz, body[row + 2u].xyz, vec3f(0.0));
+    }
+    elem[2u * params.faceCount + 4u * params.hingeCount + idx] = vec4f(contact, 0.0);
   }
   if (idx < params.hingeCount) {
     let hinge = hinges[idx];
@@ -175,7 +245,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 /** Inertia + gravity + collider contact and friction + gathered elasticity; pinned rows are zeroed. */
-export const gradientShader = PARAMS + /* wgsl */ `
+export const gradientShader = PARAMS + TOUCH + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> cand: array<vec4f>;
 @group(0) @binding(2) var<storage, read> inertial: array<vec4f>;
 @group(0) @binding(3) var<storage, read> pos: array<vec4f>;
@@ -184,24 +254,6 @@ export const gradientShader = PARAMS + /* wgsl */ `
 @group(0) @binding(6) var<storage, read> elem: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> raw: array<vec4f>;
 @group(0) @binding(8) var<storage, read> body: array<vec4f>; // per vertex: point + hit flag, normal, motion
-
-/** Penalty and friction gradient of a vertex against the contact plane through \`point\`. */
-fn touch(x: vec3f, current: vec3f, point: vec3f, normal: vec3f, motion: vec3f, carried: vec3f) -> vec3f {
-  let gap = dot(x - point, normal);
-  let penetration = max(params.contactRadius - gap, 0.0);
-  let load = params.contactStiffness * (penetration / params.contactRadius) * penetration;
-  if (!(load > 0.0)) { return vec3f(0.0); }
-  var total = -load * normal;
-  let relative = x - current - motion + carried; // carried: the slide from the substeps before (frictionStick)
-  let tangent = relative - dot(relative, normal) * normal;
-  let slip = length(tangent);
-  let frictionLoad = params.friction * load;
-  let ratio = min(slip / params.frictionEpsilon, 1.0);
-  var derivative = frictionLoad;
-  if (slip < params.frictionEpsilon) { derivative = frictionLoad * ratio * (2.0 - ratio); }
-  if (slip > 0.0) { total += derivative * (tangent / slip); }
-  return total;
-}
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -248,6 +300,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let g1 = elem[2u * f].xyz;
     let g2 = elem[2u * f + 1u].xyz;
     if (corner == 0u) { total -= g1 + g2; } else if (corner == 1u) { total += g1; } else { total += g2; }
+    total += elem[2u * params.faceCount + 4u * params.hingeCount + f].xyz / 3.0; // the centre's contact (see elementShader)
   }
   let hingeBegin = adj[params.vhOffsets + i];
   let hingeEnd = adj[params.vhOffsets + i + 1u];
@@ -344,6 +397,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
 /** Offsets into the two weight buffers: `vecs` in vec4 units, `mats` in mat4x4 units. */
 export interface WeightOffsets {
+  /** The network's width in vec4 units (24 for the pretrained, 96-wide network). */
+  quads: number;
   vecs: {
     w1: number; b1: number; b2: number; n1g: number; n1b: number; bp: number; n2g: number; n2b: number;
     b3: number; b4: number; ong: number; onb: number; bd1: number; d2: number; bd2: number;
@@ -354,7 +409,7 @@ export interface WeightOffsets {
 
 /*
  * The network runs as one dispatch per layer instead of one big per-vertex shader. Activations are
- * 96 wide = 24 vec4 per vertex and live in storage buffers; dense weights are stored as 4x4 blocks
+ * `quads` vec4 per vertex (24 for the pretrained network, 96 wide) and live in storage buffers; dense weights are stored as 4x4 blocks
  * so a layer is `y[m] += block[m][k] * x[k]`. Each invocation of a dense layer works on a tile of
  * vertices, loading every weight block once for all of them (see DENSE_TILE). On Apple GPUs this
  * was about four times faster than a per-vertex loop over weight rows.
@@ -384,7 +439,7 @@ fn gelu(v: vec4f) -> vec4f {
 }
 `;
 
-/** Features -> first encoder layer (9 -> 96, SiLU). */
+/** Features -> first encoder layer (9 -> width, SiLU). */
 export const encodeShader = (o: WeightOffsets, half: boolean) => network(half) + ACTIVATIONS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> raw: array<vec4f>;
 @group(0) @binding(2) var<storage, read> lastGradient: array<vec4f>;
@@ -405,13 +460,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let f0 = vec4f(g, lg.x);
   let f1 = vec4f(lg.yz, lu.xy);
   let f2 = vec4f(lu.z, 0.0, 0.0, 0.0);
-  for (var m = 0u; m < 24u; m++) {
+  for (var m = 0u; m < ${o.quads}u; m++) {
     var acc = vecs[${o.vecs.b1}u + m];
     for (var c = 0u; c < 4u; c++) {
       let row = ${o.vecs.w1}u + (4u * m + c) * 3u;
       acc[c] += dot(vecs[row], f0) + dot(vecs[row + 1u], f1) + dot(vecs[row + 2u], f2);
     }
-    y[i * 24u + m] = Act(silu(acc));
+    y[i * ${o.quads}u + m] = Act(silu(acc));
   }
 }
 `;
@@ -476,8 +531,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 };
 
-/** LayerNorm over each vertex's 96 features. */
-export const normShader = (gamma: number, beta: number, half: boolean) => network(half) + /* wgsl */ `
+/** LayerNorm over each vertex's features (`quads` vec4). */
+export const normShader = (gamma: number, beta: number, half: boolean, quads: number) => network(half) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> x: array<Act>;
 @group(0) @binding(2) var<storage, read> vecs: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> y: array<Act>;
@@ -487,22 +542,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.vertexCount) { return; }
   var sum = vec4f(0.0);
-  for (var k = 0u; k < 24u; k++) { sum += vec4f(x[i * 24u + k]); }
-  let mean = dot(sum, vec4f(1.0)) / 96.0;
+  for (var k = 0u; k < ${quads}u; k++) { sum += vec4f(x[i * ${quads}u + k]); }
+  let mean = dot(sum, vec4f(1.0)) / ${4 * quads}.0;
   var squares = vec4f(0.0);
-  for (var k = 0u; k < 24u; k++) {
-    let d = vec4f(x[i * 24u + k]) - mean;
+  for (var k = 0u; k < ${quads}u; k++) {
+    let d = vec4f(x[i * ${quads}u + k]) - mean;
     squares += d * d;
   }
-  let inv = inverseSqrt(dot(squares, vec4f(1.0)) / 96.0 + 1e-5);
-  for (var k = 0u; k < 24u; k++) {
-    y[i * 24u + k] = Act((vec4f(x[i * 24u + k]) - mean) * inv * vecs[${gamma}u + k] + vecs[${beta}u + k]);
+  let inv = inverseSqrt(dot(squares, vec4f(1.0)) / ${4 * quads}.0 + 1e-5);
+  for (var k = 0u; k < ${quads}u; k++) {
+    y[i * ${quads}u + k] = Act((vec4f(x[i * ${quads}u + k]) - mean) * inv * vecs[${gamma}u + k] + vecs[${beta}u + k]);
   }
 }
 `;
 
-/** Mean of the neighbours' features (self-loop included); dispatch (ceil(n / 64), 24). */
-export const gatherShader = (half: boolean) => network(half) + /* wgsl */ `
+/** Mean of the neighbours' features (self-loop included); dispatch (ceil(n / 64), quads). */
+export const gatherShader = (half: boolean, quads: number) => network(half) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> x: array<Act>;
 @group(0) @binding(2) var<storage, read> adj: array<u32>;
 @group(0) @binding(3) var<storage, read_write> y: array<Act>;
@@ -515,8 +570,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let begin = adj[params.nbOffsets + i];
   let end = adj[params.nbOffsets + i + 1u];
   var sum = vec4f(0.0);
-  for (var e = begin; e < end; e++) { sum += vec4f(x[adj[params.nbList + e] * 24u + k]); }
-  y[i * 24u + k] = Act(sum / f32(max(end - begin, 1u)));
+  for (var e = begin; e < end; e++) { sum += vec4f(x[adj[params.nbList + e] * ${quads}u + k]); }
+  y[i * ${quads}u + k] = Act(sum / f32(max(end - begin, 1u)));
 }
 `;
 
@@ -531,53 +586,53 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.vertexCount) { return; }
   var acc = vecs[${o.vecs.bd2}u].xyz;
-  for (var k = 0u; k < 24u; k++) {
-    let xk = vec4f(x[i * 24u + k]);
-    acc += vec3f(dot(vecs[${o.vecs.d2}u + k], xk), dot(vecs[${o.vecs.d2 + 24}u + k], xk), dot(vecs[${o.vecs.d2 + 48}u + k], xk));
+  for (var k = 0u; k < ${o.quads}u; k++) {
+    let xk = vec4f(x[i * ${o.quads}u + k]);
+    acc += vec3f(dot(vecs[${o.vecs.d2}u + k], xk), dot(vecs[${o.vecs.d2 + o.quads}u + k], xk), dot(vecs[${o.vecs.d2 + 2 * o.quads}u + k], xk));
   }
   direction[i] = vec4f(safeTanh(acc), 0.0);
 }
 `;
 
-/** Partial sums of the output features for the global mean pool: bin = vertex % ${POOL_BINS}. Dispatch 24. */
-export const poolShader = (half: boolean) => network(half) + /* wgsl */ `
+/** Partial sums of the output features for the global mean pool: bin = vertex % ${POOL_BINS}. Dispatch `quads`. */
+export const poolShader = (half: boolean, quads: number) => network(half) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> x: array<Act>;
 @group(0) @binding(2) var<storage, read_write> pool: array<vec4f>;
 
 @compute @workgroup_size(${POOL_BINS})
 fn main(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
   var sum = vec4f(0.0);
-  for (var i = lid.x; i < params.vertexCount; i += ${POOL_BINS}u) { sum += vec4f(x[i * 24u + wid.x]); }
-  pool[lid.x * 24u + wid.x] = sum;
+  for (var i = lid.x; i < params.vertexCount; i += ${POOL_BINS}u) { sum += vec4f(x[i * ${quads}u + wid.x]); }
+  pool[lid.x * ${quads}u + wid.x] = sum;
 }
 `;
 
-/** Scale head, stage 1: finish the mean pool. Writes small[0..24]. */
-export const poolMeanShader = PARAMS + /* wgsl */ `
+/** Scale head, stage 1: finish the mean pool. Writes small[0..quads]. */
+export const poolMeanShader = (quads: number) => PARAMS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> pool: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> small: array<vec4f>;
 
-@compute @workgroup_size(24)
+@compute @workgroup_size(${quads})
 fn main(@builtin(local_invocation_id) lid: vec3u) {
   var sum = vec4f(0.0);
-  for (var bin = 0u; bin < ${POOL_BINS}u; bin++) { sum += pool[bin * 24u + lid.x]; }
+  for (var bin = 0u; bin < ${POOL_BINS}u; bin++) { sum += pool[bin * ${quads}u + lid.x]; }
   small[lid.x] = sum / f32(params.vertexCount);
 }
 `;
 
-/** Scale head, stage 2: hidden layer on the pooled features. Reads small[0..24], writes hidden[0..24]. */
+/** Scale head, stage 2: hidden layer on the pooled features. Reads small[0..quads], writes hidden[0..quads]. */
 export const scaleHiddenShader = (o: WeightOffsets, half: boolean) => network(half) + ACTIVATIONS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> small: array<vec4f>;
 @group(0) @binding(2) var<storage, read> mats: array<Block>;
 @group(0) @binding(3) var<storage, read> vecs: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> hidden: array<vec4f>;
 
-@compute @workgroup_size(24)
+@compute @workgroup_size(${o.quads})
 fn main(@builtin(local_invocation_id) lid: vec3u) {
   let m = lid.x;
   // The "0.0 * params.dt" keeps binding 0 in the auto-generated layout; every stage binds Params.
   var acc = vecs[${o.vecs.bs1}u + m] + vec4f(0.0 * params.dt);
-  for (var k = 0u; k < 24u; k++) { acc += vec4f(mats[${o.mats.s1}u + m * 24u + k] * Act(small[k])); }
+  for (var k = 0u; k < ${o.quads}u; k++) { acc += vec4f(mats[${o.mats.s1}u + m * ${o.quads}u + k] * Act(small[k])); }
   hidden[m] = silu(acc);
 }
 `;
@@ -595,9 +650,9 @@ export const scaleShader = (o: WeightOffsets) => PARAMS + ACTIVATIONS + /* wgsl 
 @compute @workgroup_size(1)
 fn main() {
   var acc = vecs[${o.vecs.bs2}u].xyz + vec3f(0.0 * params.dt);
-  for (var k = 0u; k < 24u; k++) {
+  for (var k = 0u; k < ${o.quads}u; k++) {
     let xk = hidden[k];
-    acc += vec3f(dot(vecs[${o.vecs.s2}u + k], xk), dot(vecs[${o.vecs.s2 + 24}u + k], xk), dot(vecs[${o.vecs.s2 + 48}u + k], xk));
+    acc += vec3f(dot(vecs[${o.vecs.s2}u + k], xk), dot(vecs[${o.vecs.s2 + o.quads}u + k], xk), dot(vecs[${o.vecs.s2 + 2 * o.quads}u + k], xk));
   }
   let controller = 2.0 * safeTanh(acc * 0.5) - 1.0;
   let scale = max(glob[1].xyz + controller, vec3f(${MIN_LOG_SCALE}.0));

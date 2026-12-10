@@ -1,11 +1,12 @@
 import type { ClothModel } from '../model';
 import type { OptimizerWeights } from '../weights';
-import { contactSettings, edgeLengths, stepScaleCap } from '../contact';
+import { START_ROUNDS, contactSettings, edgeLengths, stepScaleCap } from '../contact';
 import { bodyReach, type BodyFrame, type BodyMesh } from '../body';
 import { bodyQueryShader } from './bodyShaders';
 import {
   blockPrefixShader, blockSumShader, compactShader, contactGatherShader, contactLayout, gridBuildShader,
   carryShader, pairForceShader, pairPlaneShader, pairSettleShader, queryShader, truncateShader, type ContactLayout,
+  REFRESH_ARGS, REFRESH_BYTES, gridClearShader, refreshArgs, refreshPairsShader, refreshShader, snapshotShader,
 } from './contactShaders';
 import {
   ColliderKind, MAX_COLLIDERS,
@@ -93,9 +94,11 @@ export function packWeights(weights: OptimizerWeights): { mats: Float32Array; ve
     }
     return mats.push(data);
   };
+  const W = weights.width;
   const offsets: WeightOffsets = {
+    quads: W / 4,
     vecs: {
-      w1: rows('input_encoder.0.weight', 96, 9), b1: vector('input_encoder.0.bias'),
+      w1: rows('input_encoder.0.weight', W, 9), b1: vector('input_encoder.0.bias'),
       b2: vector('input_encoder.2.bias'),
       n1g: vector('blocks.0.norm1.weight'), n1b: vector('blocks.0.norm1.bias'),
       bp: vector('blocks.0.projection.bias'),
@@ -103,17 +106,17 @@ export function packWeights(weights: OptimizerWeights): { mats: Float32Array; ve
       b3: vector('blocks.0.mlp.0.bias'), b4: vector('blocks.0.mlp.2.bias'),
       ong: vector('output_norm.weight'), onb: vector('output_norm.bias'),
       bd1: vector('direction_head.0.bias'),
-      d2: rows('direction_head.2.weight', 3, 96), bd2: vector('direction_head.2.bias'),
+      d2: rows('direction_head.2.weight', 3, W), bd2: vector('direction_head.2.bias'),
       bs1: vector('scale_head.0.bias'),
-      s2: rows('scale_head.2.weight', 3, 96), bs2: vector('scale_head.2.bias'),
+      s2: rows('scale_head.2.weight', 3, W), bs2: vector('scale_head.2.bias'),
     },
     mats: {
-      w2: blocks('input_encoder.2.weight', 96, 96),
-      p: blocks('blocks.0.projection.weight', 96, 96),
-      w3: blocks('blocks.0.mlp.0.weight', 384, 96),
-      w4: blocks('blocks.0.mlp.2.weight', 96, 384),
-      d1: blocks('direction_head.0.weight', 96, 96),
-      s1: blocks('scale_head.0.weight', 96, 96),
+      w2: blocks('input_encoder.2.weight', W, W),
+      p: blocks('blocks.0.projection.weight', W, W),
+      w3: blocks('blocks.0.mlp.0.weight', 4 * W, W),
+      w4: blocks('blocks.0.mlp.2.weight', W, 4 * W),
+      d1: blocks('direction_head.0.weight', W, W),
+      s1: blocks('scale_head.0.weight', W, W),
     },
   };
   return { mats: mats.finish(), vecs: vecs.finish(), offsets };
@@ -161,7 +164,8 @@ export class GpuSolver implements SolverBackend {
   private physics: Stage[] = [];
   private network: Stage[] = [];
   /**
-   * Cloth-cloth contact. Detection (run once per substep): build the hash grids, find the pairs,
+   * Cloth-cloth contact. Detection (at the start of a substep and again when a vertex reaches its
+   * budget, see `refreshShader`): build the hash grids, find the pairs,
    * pack them. Then per-pair stages, dispatched indirectly over the pair count the GPU found, and
    * per-vertex gathers.
    */
@@ -176,9 +180,14 @@ export class GpuSolver implements SolverBackend {
   private pairSettle!: Stage;
   private slidesKept = false;
   private contactGather!: Stage;
-  private planePrepare!: Stage;
   private planeIteration!: Stage;
   private truncatePrepare!: Stage;
+  /** Detecting again within a substep, see `refreshShader`. */
+  private refresh!: Stage;
+  private refreshPairs!: Stage;
+  private snapshot!: Stage;
+  private gridClear!: Stage;
+  private refreshOn!: Uint32Array<ArrayBuffer>;
   private truncateIteration!: Stage;
   /** Mesh colliders: the per-vertex closest-point query, and which collider state the GPU holds. */
   private bodyQuery!: Stage;
@@ -290,23 +299,23 @@ export class GpuSolver implements SolverBackend {
     create('faces', new Uint32Array(faceData));
     create('hinges', new Uint32Array(hingeData));
     create('adj', adjacency);
-    create('elem', (2 * model.faceCount + 4 * model.hingeCount) * 16);
+    create('elem', (3 * model.faceCount + 4 * model.hingeCount) * 16);
     create('stat', STAT_PARTS * 16);
     create('glob', new Float32Array(16));
     create('best', vec4Bytes);
     create('mats', half ? toHalf(packed.mats) : packed.mats);
     create('vecs', packed.vecs);
-    // Activations, 24 vec4 per vertex (96 for the MLP's hidden layer). Dense layers work on tiles
+    // Activations, Q vec4 per vertex (four times that for the MLP's hidden layer); Q = 24 for the pretrained network. Dense layers work on tiles
     // of four vertices, so the vertex count is padded to a multiple of four.
     const padded = Math.ceil(n / DENSE_TILE) * DENSE_TILE;
-    const actBytes = half ? 8 : 16;
+    const actBytes = half ? 8 : 16, Q = weights.width / 4;
     for (const name of ['encoded', 'h0', 'normed', 'mean', 'residual', 'mlpIn', 'mlpOut', 'outNorm', 'head']) {
-      create(name, padded * 24 * actBytes);
+      create(name, padded * Q * actBytes);
     }
-    create('mlpHidden', padded * 96 * actBytes);
-    create('pool', POOL_BINS * 24 * 16);
-    create('pooled', 24 * 16);
-    create('scaleHidden', 24 * 16);
+    create('mlpHidden', padded * 4 * Q * actBytes);
+    create('pool', POOL_BINS * Q * 16);
+    create('pooled', Q * 16);
+    create('scaleHidden', Q * 16);
     const layout = (this.layout = contactLayout(model, this.adjacencyOffsets[6], this.adjacencyOffsets[7]));
     const { rows } = layout;
     create('edges', edgeCount ? model.edges : 8);
@@ -317,7 +326,9 @@ export class GpuSolver implements SolverBackend {
     create('rows', (rows + 1) * 4);
     create('rowsOld', (rows + 1) * 4);
     create('cinfo', 32, storage | GPUBufferUsage.INDIRECT);
-    create('bodyContact', n * 64); // per vertex: the mesh collider's contact plane (3 rows), the slide carried on (1)
+    create('reference', n * 16); // where the cloth was when its pairs were detected
+    create('refresh', REFRESH_BYTES, storage | GPUBufferUsage.INDIRECT); // see refreshShader
+    create('bodyContact', (n + model.faceCount) * 64); // per vertex, then per face: the mesh collider's contact plane (3 rows), the slide carried on (1, vertices)
     for (const name of BODY_BUFFERS) create(name, 64);
     this.writeLogScale();
 
@@ -339,43 +350,44 @@ export class GpuSolver implements SolverBackend {
         [input, 'mats', 'vecs', output, ...(residual ? [residual] : [])],
         [Math.ceil(padded / DENSE_TILE / 16), Math.ceil(layer.outQuads / DENSE_OUTPUTS / 4)]);
     const norm = (name: string, input: string, output: string, gamma: number, beta: number) =>
-      stage(name, normShader(gamma, beta, half), [input, 'vecs', output], perVertex);
+      stage(name, normShader(gamma, beta, half, Q), [input, 'vecs', output], perVertex);
 
     this.prepare = stage('prepare', prepareShader, ['pos', 'vel', 'vstatic', 'adj', 'faces', 'inertial', 'proposed', 'bodyContact'], perVertex);
     this.finish = stage('finish', finishShader, ['cand', 'pos', 'rawVel', 'glob', 'best', 'bodyContact'], perVertex);
     this.begin = stage('begin', beginShader, ['glob'], once);
     this.smooth = stage('smooth', smoothShader, ['rawVel', 'adj', 'vstatic', 'vel'], perVertex);
     this.physics = [
-      stage('element', elementShader, ['cand', 'faces', 'hinges', 'elem'],
+      stage('element', elementShader, ['cand', 'faces', 'hinges', 'elem', 'pos', 'bodyContact'],
         [Math.ceil(Math.max(model.faceCount, model.hingeCount) / WORKGROUP), 1]),
       stage('gradient', gradientShader, ['cand', 'inertial', 'pos', 'vstatic', 'adj', 'elem', 'raw', 'bodyContact'], perVertex),
     ];
-    this.bodyQuery = stage('bodyQuery', bodyQueryShader, ['pos', ...BODY_BUFFERS, 'bodyContact'], perVertex);
+    this.bodyQuery = stage('bodyQuery', bodyQueryShader, ['pos', ...BODY_BUFFERS, 'bodyContact', 'faces'],
+      [Math.ceil((n + model.faceCount) / WORKGROUP), 1]);
     this.network = [
       stage('reduce', reduceShader, ['raw', 'stat'], once),
       stage('rms', rmsShader, ['stat', 'glob'], once),
       stage('keep', keepShader, ['glob', 'cand', 'best'], perVertex),
       // Learned optimizer.
       stage('encode', encodeShader(o, half), ['raw', 'lastGradient', 'lastUpdate', 'glob', 'vecs', 'encoded'], perVertex),
-      dense('encoder2', 'encoded', 'h0', { inQuads: 24, outQuads: 24, mat: o.mats.w2, bias: o.vecs.b2, activation: 'none' }),
+      dense('encoder2', 'encoded', 'h0', { inQuads: Q, outQuads: Q, mat: o.mats.w2, bias: o.vecs.b2, activation: 'none' }),
       norm('norm1', 'h0', 'normed', o.vecs.n1g, o.vecs.n1b),
-      stage('gather', gatherShader(half), ['normed', 'adj', 'mean'], [Math.ceil(n / WORKGROUP), 24]),
-      dense('projection', 'mean', 'residual', { inQuads: 24, outQuads: 24, mat: o.mats.p, bias: o.vecs.bp, activation: 'none' }, 'h0'),
+      stage('gather', gatherShader(half, Q), ['normed', 'adj', 'mean'], [Math.ceil(n / WORKGROUP), Q]),
+      dense('projection', 'mean', 'residual', { inQuads: Q, outQuads: Q, mat: o.mats.p, bias: o.vecs.bp, activation: 'none' }, 'h0'),
       norm('norm2', 'residual', 'mlpIn', o.vecs.n2g, o.vecs.n2b),
-      dense('mlp1', 'mlpIn', 'mlpHidden', { inQuads: 24, outQuads: 96, mat: o.mats.w3, bias: o.vecs.b3, activation: 'gelu' }),
-      dense('mlp2', 'mlpHidden', 'mlpOut', { inQuads: 96, outQuads: 24, mat: o.mats.w4, bias: o.vecs.b4, activation: 'none' }, 'residual'),
+      dense('mlp1', 'mlpIn', 'mlpHidden', { inQuads: Q, outQuads: 4 * Q, mat: o.mats.w3, bias: o.vecs.b3, activation: 'gelu' }),
+      dense('mlp2', 'mlpHidden', 'mlpOut', { inQuads: 4 * Q, outQuads: Q, mat: o.mats.w4, bias: o.vecs.b4, activation: 'none' }, 'residual'),
       norm('outputNorm', 'mlpOut', 'outNorm', o.vecs.ong, o.vecs.onb),
-      dense('direction1', 'outNorm', 'head', { inQuads: 24, outQuads: 24, mat: o.mats.d1, bias: o.vecs.bd1, activation: 'silu' }),
+      dense('direction1', 'outNorm', 'head', { inQuads: Q, outQuads: Q, mat: o.mats.d1, bias: o.vecs.bd1, activation: 'silu' }),
       stage('direction2', directionShader(o, half), ['head', 'vecs', 'direction'], perVertex),
-      stage('pool', poolShader(half), ['outNorm', 'pool'], [24, 1]),
-      stage('poolMean', poolMeanShader, ['pool', 'pooled'], once),
+      stage('pool', poolShader(half, Q), ['outNorm', 'pool'], [Q, 1]),
+      stage('poolMean', poolMeanShader(Q), ['pool', 'pooled'], once),
       stage('scaleHidden', scaleHiddenShader(o, half), ['pooled', 'mats', 'vecs', 'scaleHidden'], once),
       stage('scale', scaleShader(o), ['scaleHidden', 'vecs', 'glob'], once),
       stage('apply', applyShader, ['direction', 'glob', 'vstatic', 'raw', 'cand', 'proposed', 'lastGradient'], perVertex),
     ];
     // The bindings below are listed in binding order; a gap in a shader's numbering is not allowed.
     const perRow: [number, number] = [Math.ceil(rows / WORKGROUP), 1];
-    const grid = ['pos', 'faces', 'edges'];
+    const grid = ['reference', 'faces', 'edges'];
     this.detection = [
       stage('gridBuild', gridBuildShader(layout), [...grid, 'heads', 'cells'], perRow),
       stage('query', queryShader(layout), [...grid, 'heads', 'cells', 'adj', 'counts', 'scratch'], perRow),
@@ -387,12 +399,16 @@ export class GpuSolver implements SolverBackend {
     this.pairForce = stage('pairForce', pairForceShader(layout), ['cand', 'pos', 'pairs', 'pairCarried', 'pairOut'], once);
     this.pairSettle = stage('pairSettle', pairSettleShader(layout), ['cand', 'pos', 'pairs', 'pairCarried', 'glob', 'pairSlide'], once);
     this.contactGather = stage('contactGather', contactGatherShader(layout), ['adj', 'rows', 'pairOut', 'vstatic', 'raw'], perVertex);
-    this.planePrepare = stage('planePrepare', pairPlaneShader(layout), ['pos', 'proposed', 'pairs', 'pairOut'], once);
     this.planeIteration = stage('planeIteration', pairPlaneShader(layout), ['cand', 'proposed', 'pairs', 'pairOut'], once);
     this.truncatePrepare = stage('truncatePrepare', truncateShader(layout, true),
-      ['pos', 'proposed', 'adj', 'rows', 'pairOut', 'cand'], perVertex);
+      ['reference', 'proposed', 'adj', 'rows', 'pairOut', 'cand'], perVertex);
     this.truncateIteration = stage('truncateIteration', truncateShader(layout, false),
-      ['pos', 'proposed', 'adj', 'rows', 'pairOut', 'cand', 'lastUpdate', 'vstatic'], perVertex);
+      ['reference', 'proposed', 'adj', 'rows', 'pairOut', 'cand', 'lastUpdate', 'vstatic'], perVertex);
+    this.refresh = stage('refresh', refreshShader(layout), ['cand', 'refresh'], once);
+    this.refreshPairs = stage('refreshPairs', refreshPairsShader, ['cinfo', 'refresh'], once);
+    this.snapshot = stage('snapshot', snapshotShader, ['cand', 'reference'], perVertex);
+    this.gridClear = stage('gridClear', gridClearShader, ['heads', 'counts'], once);
+    this.refreshOn = refreshArgs(layout);
     this.growPairs(Math.max(8 * rows, 16384), 64);
   }
 
@@ -428,7 +444,7 @@ export class GpuSolver implements SolverBackend {
         label: `drape-${name}`, size: sizes[name], usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
     }
-    for (const stage of [...this.detection, this.carry, this.pairForce, this.pairSettle, this.contactGather, this.planePrepare,
+    for (const stage of [...this.detection, this.carry, this.pairForce, this.pairSettle, this.contactGather,
       this.planeIteration, this.truncatePrepare, this.truncateIteration]) {
       if (stage.bound.some((key) => PAIR_BUFFERS.includes(key))) this.bind(stage);
     }
@@ -526,7 +542,7 @@ export class GpuSolver implements SolverBackend {
     if (colliders.length > MAX_COLLIDERS) throw new Error(`three-drape: at most ${MAX_COLLIDERS} colliders are supported`);
     const f = new Float32Array(this.paramsData), u = new Uint32Array(this.paramsData);
     const { model } = this;
-    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
+    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius,
       this.travel, params.dt);
     const longest = Math.max(STRETCH_MARGIN * this.longestRest, OBSERVED_MARGIN * this.longestSeen);
     this.queryRadius = settings.radius;
@@ -548,7 +564,7 @@ export class GpuSolver implements SolverBackend {
       settings.rings,
       frame?.start ?? 0, frame?.end ?? 0, frame ? bodyReach(params.contactRadius, frame.travel, frame.body.maxMargin) : 0, frame ? 2 - this.bodyLatest : 0,
       params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, params.frictionStick ? 1 : 0,
-      stepScaleCap(params.selfContact, settings.budget, this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius), 0,
+      stepScaleCap(params.selfContact, settings.budget, this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius), params.triangleContact ? 1 : 0,
     ], 8);
     u.set([
       model.vertexCount, model.faceCount, model.hingeCount, colliders.length, ...this.adjacencyOffsets.slice(0, 6),
@@ -573,12 +589,11 @@ export class GpuSolver implements SolverBackend {
     const contact = params.selfContact;
     const sticking = contact && !!params.frictionStick && params.selfContactStiffness !== 0;
     const encoder = this.device.createCommandEncoder();
-    if (contact) {
-      encoder.clearBuffer(this.buffers.heads);
-      encoder.clearBuffer(this.buffers.counts);
-    }
+    // The candidate starts where the cloth is, and the first detection of the substep is due.
+    encoder.copyBufferToBuffer(this.buffers.pos, 0, this.buffers.cand, 0, this.buffers.pos.size);
+    if (contact) this.device.queue.writeBuffer(this.buffers.refresh, 0, this.refreshOn);
     if (sticking) {
-      // The pair list as it is before this substep's detection, for `carry` to look pairs up in.
+      // The pair list as it is before this substep's detections, for `carry` to look pairs up in.
       const { pairs, pairsOld, rows, rowsOld } = this.buffers;
       if (this.slidesKept) {
         encoder.copyBufferToBuffer(pairs, 0, pairsOld, 0, pairs.size);
@@ -600,14 +615,40 @@ export class GpuSolver implements SolverBackend {
       pass.setBindGroup(0, stage.bindGroup);
       pass.dispatchWorkgroupsIndirect(this.buffers.cinfo, 0);
     };
-    if (contact) this.detection.forEach(run);
-    if (sticking) run(this.carry);
+    /** Stages that run only when the pairs are to be detected again (see `refreshShader`). */
+    const runIf = (stage: Stage, args: number) => {
+      pass.setPipeline(stage.pipeline);
+      pass.setBindGroup(0, stage.bindGroup);
+      pass.dispatchWorkgroupsIndirect(this.buffers.refresh, args);
+    };
+    const [gridBuild, query, blockSum, blockPrefix, compact] = this.detection;
+    /** A new snapshot and its pairs, if the truncation before asked for them. */
+    const detect = () => {
+      runIf(this.snapshot, REFRESH_ARGS.vertices);
+      runIf(this.gridClear, REFRESH_ARGS.clear);
+      runIf(gridBuild, REFRESH_ARGS.rows);
+      runIf(query, REFRESH_ARGS.rows);
+      runIf(blockSum, REFRESH_ARGS.blocks);
+      runIf(blockPrefix, REFRESH_ARGS.once);
+      runIf(compact, REFRESH_ARGS.rows);
+      if (sticking) runIf(this.carry, REFRESH_ARGS.rows);
+    };
     if (frame && params.contactStiffness !== 0) run(this.bodyQuery);
     run(this.begin);
     run(this.prepare);
     const planes = contact && params.selfContactTruncation;
-    if (planes) runPairs(this.planePrepare);
-    run(this.truncatePrepare);
+    if (contact) {
+      // Toward where the iterations start, detecting again whenever a vertex reaches its budget.
+      for (let round = 0; round < START_ROUNDS; round++) {
+        if (round > 0) run(this.refresh);
+        detect();
+        run(this.refreshPairs);
+        if (planes) runIf(this.planeIteration, REFRESH_ARGS.pairs);
+        runIf(this.truncatePrepare, REFRESH_ARGS.vertices);
+      }
+    } else {
+      run(this.truncatePrepare);
+    }
     for (let iteration = 0; iteration < params.iterations; iteration++) {
       this.physics.forEach(run);
       if (contact && params.selfContactStiffness !== 0) {
@@ -617,6 +658,11 @@ export class GpuSolver implements SolverBackend {
       this.network.forEach(run);
       if (planes) runPairs(this.planeIteration);
       run(this.truncateIteration);
+      // The pairs the next iteration works with; the last iteration's are the ones settled below.
+      if (planes && iteration + 1 < params.iterations) {
+        run(this.refresh);
+        detect();
+      }
     }
     if (sticking) runPairs(this.pairSettle);
     run(this.finish);
@@ -703,7 +749,7 @@ export class GpuSolver implements SolverBackend {
     if (given) for (let i = 0; i < given.length; i += 4) given[i + 3] = -given[i + 1];
     queue.writeBuffer(this.buffers.vel, 0, (given ?? zeros) as GPUAllowSharedBufferSource);
     for (const name of ['lastGradient', 'lastUpdate']) queue.writeBuffer(this.buffers[name], 0, zeros);
-    queue.writeBuffer(this.buffers.bodyContact, 0, new Float32Array(this.vertexCount * 16)); // the slides carried on
+    queue.writeBuffer(this.buffers.bodyContact, 0, new Float32Array((this.vertexCount + this.model.faceCount) * 16)); // the contacts remembered and the slides carried on
 
     this.setPinTargets(positions);
     this.writeLogScale();

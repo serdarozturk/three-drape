@@ -13,6 +13,8 @@ import type { ClothModel } from './model';
 import type { ColliderData } from './types';
 
 export const DAT_GAMMA = 0.85;
+/** A vertex this close to its budget (as a fraction of it) asks for a new detection. */
+export const REFRESH_AT = 1 - 1e-6;
 /** Epsilon of the reference's closest_point_edge_edge (compared with squared lengths). */
 export const EDGE_EPS = 1e-5;
 
@@ -251,30 +253,35 @@ export function edgeLengths(model: ClothModel): { mean: number; longest: number 
   return { mean: sum / Math.max(edges.length / 2, 1), longest };
 }
 
-/** The automatic query radius grows at most this much to keep up with a fast collider. */
-const MAX_QUERY_GROWTH = 3;
 /**
  * The budget of slow cloth: this many times what its fastest vertex moved in a substep lately, plus
  * a gain in speed of this many m/s (gravity adds 0.16 m/s in a 60 Hz frame).
  */
 const TRAVEL_MARGIN = 1.5;
 const TRAVEL_GAIN = 0.3;
-/** Cloth pushed by a collider may move this much faster than the collider itself. */
-const COLLIDER_MARGIN = 1.3;
+/**
+ * How often the pairs may be detected again while the cloth moves to where a substep starts its
+ * iterations (the reference's 8 projections), see REFRESH below.
+ */
+export const START_ROUNDS = 8;
 
 /**
- * Query radius, contact filter and per-substep movement budget for a mesh. `queryRadius` 0 means
- * automatic: 2 cm as in the reference, but on a finer mesh 0.6 of the mean edge, because beyond
- * that every vertex pairs with its own surroundings; at least 3 contact radii.
+ * Query radius, contact filter and movement budget for a mesh. `queryRadius` 0 means automatic:
+ * 2 cm as in the reference, but on a finer mesh 0.6 of the mean edge, because beyond that every
+ * vertex pairs with its own surroundings; at least 3 contact radii.
  *
- * No vertex may move more than the budget (gamma * radius / 2) in a substep, so a collider that
- * moves further than that would pass through the cloth it pushes. The automatic radius therefore
- * grows with the fastest collider, up to MAX_QUERY_GROWTH times (more pairs while it lasts).
+ * REFRESH. No vertex may move further than the budget (gamma * radius / 2) from where it was when
+ * the pairs were detected: within that distance no two parts of the cloth can meet that are not
+ * listed. The budget is not a speed limit. When a vertex reaches it, the pairs are detected again
+ * where the cloth is now and the vertex goes on (as the reference does): up to START_ROUNDS times
+ * on the way to the start of the iterations, and once after every iteration. Cloth in front of a
+ * hand or a knee, or under a collider that moves fast, can therefore get out of its way however
+ * fast that is; held to one budget per substep it could not, and the collider went through it.
  *
- * The other way round, cloth that moves slowly needs no 2 cm of room, and every pair within the
- * radius costs time in every iteration. Given `travel`, the largest distance a vertex moved in one
- * of the last substeps, the automatic radius shrinks to what that speed needs (see TRAVEL_MARGIN),
- * down to 3 contact radii. The budget is then a speed limit that rises from frame to frame.
+ * Cloth that moves slowly needs no 2 cm of room, and every pair within the radius costs time in
+ * every iteration. Given `travel`, the largest distance a vertex moved in one of the last
+ * substeps, the automatic radius shrinks to what that speed needs (see TRAVEL_MARGIN), down to 3
+ * contact radii; what moves faster than that detects again.
  *
  * Rings: neighbouring triangles of a coarse mesh are far apart at rest, so they can be contact
  * pairs (1 = skip only pairs that share a vertex) and a fold cannot pass through its own
@@ -291,8 +298,7 @@ export function stepScaleCap(selfContact: boolean, budget: number, meanEdge: num
   return Math.log(selfContact ? budget : contactSettings(meanEdge, queryRadius, contactRadius).budget);
 }
 
-export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number,
-                                colliders: ColliderData[] = [], travel?: number, dt = 1 / 300) {
+export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number, travel?: number, dt = 1 / 300) {
   let radius = queryRadius;
   if (!(radius > 0)) {
     const full = Math.max(Math.min(0.02, 0.6 * meanEdge), 3 * contactRadius);
@@ -302,11 +308,6 @@ export function contactSettings(meanEdge: number, queryRadius: number, contactRa
       const needed = (TRAVEL_MARGIN * travel + TRAVEL_GAIN * dt) / (DAT_GAMMA * 0.5);
       radius = Math.min(full, Math.max(needed, 3 * contactRadius));
     }
-    // Mesh colliders are left out: their fastest vertex (a hand, a foot) is rarely the one touching
-    // the cloth, and a larger radius on a dense garment multiplies the number of pairs.
-    let fastest = 0;
-    for (const collider of colliders) fastest = Math.max(fastest, Math.hypot(...collider.motion));
-    radius = Math.min(Math.max(radius, (COLLIDER_MARGIN * fastest) / (DAT_GAMMA * 0.5)), MAX_QUERY_GROWTH * full);
   }
   const rings = meanEdge > 6 * contactRadius ? 1 : 2;
   return { radius, rings, budget: DAT_GAMMA * radius * 0.5 };
@@ -474,6 +475,9 @@ export class ContactTracker {
     this.faceSpheres = new Float64Array(4 * model.faceCount);
     this.edgeSpheres = new Float64Array(2 * model.edges.length); // 4 per edge
   }
+
+  /** Set by `truncate`: a vertex reached its budget. */
+  refresh = false;
 
   /** How far a vertex may move from its snapshot position before the next detection. */
   get budget() {
@@ -733,9 +737,11 @@ export class ContactTracker {
   /**
    * Divide and Truncate: move from `current` toward `proposed` as far as is safe. Each vertex is
    * stopped short of the planes dividing it from its listed pairs and kept within `budget` of the
-   * snapshot. Returns the truncated positions.
+   * snapshot. Returns the truncated positions; `refresh` then says whether a vertex reached its
+   * budget, and the pairs have to be detected again before the cloth can go on (see REFRESH).
    */
   truncate(proposed: Float64Array, current: Float64Array): Float64Array {
+    this.refresh = false;
     const n = this.model.vertexCount;
     const fractions = new Float64Array(n).fill(1);
     for (let pair = 0; pair < this.count; pair++) {
@@ -749,8 +755,12 @@ export class ContactTracker {
     for (let v = 0; v < n; v++) {
       const point = at(current, v);
       const direction = scale(sub(at(proposed, v), point), fractions[v]);
-      const step = radiusBudget(point, direction, at(this.reference, v), this.budget);
+      const reference = at(this.reference, v);
+      const step = radiusBudget(point, direction, reference, this.budget);
       for (let k = 0; k < 3; k++) out[3 * v + k] = point[k] + direction[k] * step;
+      if (step < 1 || Math.hypot(out[3 * v] - reference[0], out[3 * v + 1] - reference[1], out[3 * v + 2] - reference[2]) >= REFRESH_AT * this.budget) {
+        this.refresh = true;
+      }
     }
     return out;
   }

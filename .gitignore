@@ -3,3 +3,4 @@ dist
 .DS_Store
 # Mixamo downloads: converted with tools/convert_dance.ts, not redistributed
 tools/mixamo
+training/

@@ -16,12 +16,13 @@ of scenes, not a library. This package is an independent port aimed at driving y
 meshes.
 
 Status: cloth elasticity, pins, wind, sphere / plane / triangle-mesh colliders and cloth-cloth
-contact work. Stitched garments are not ported yet.
+contact work. Stitched garments are not ported yet. Being worked on: what cloth-cloth contact
+costs on a garment in motion.
 
 ```ts
 import { Drape } from 'three-drape';
 
-const drape = await Drape.create({ weights: '/nedo-weights.bin' });
+const drape = await Drape.create({ weights: '/nedo-48.bin' });
 const cloth = await drape.addCloth(mesh, { pin: (p) => p.y > 1.9 });
 const ball = drape.addSphere(new THREE.Vector3(0, 0.3, 0), 0.3);
 drape.addPlane(); // ground at y = 0
@@ -109,6 +110,8 @@ against finite differences, and a drape test.
     triangles. As with spheres only cloth vertices collide, so a cloth triangle cuts across the
     collider's curves between its corners; set the margin to that depth, about `d^2 / (8 R)` for
     cloth edges of length d on a curve of radius R (the demo computes it per grid resolution).
+    With `params.triangleContact` the centres of the cloth's triangles collide as well and half
+    of that is enough.
   - Triangles must face outward: the side the cloth is pushed to is the front of the closest
     triangle. Mirrored meshes (negative scale) are handled. An open mesh works while the cloth
     stays on its front.
@@ -128,7 +131,7 @@ against finite differences, and a drape test.
   resolved (see the render loop in `demo/sheet.ts`); otherwise the drawn collider runs ahead of the
   cloth and looks as if it passes through it.
 - `drape.params` and `cloth.material` are plain objects read on every step, so everything in them
-  can be changed at runtime: `dt`, `iterations`, `gravity`, `damping`, `velocitySmoothing`, `adaptiveStart`, `frictionStick`, `wind`, `windDrag`,
+  can be changed at runtime: `dt`, `iterations`, `gravity`, `damping`, `velocitySmoothing`, `adaptiveStart`, `frictionStick`, `triangleContact`, `wind`, `windDrag`,
   `contactRadius`, `contactStiffness`, `selfContact`, `selfContactRadius`, `selfContactStiffness`,
   `selfContactQueryRadius`, `selfContactTruncation`, and per cloth `density`, `stretchStiffness`,
   `areaStiffness`, `bendStiffness`, `friction`.
@@ -174,26 +177,31 @@ Units are metres, kilograms and seconds.
 On by default (`params.selfContact`). A cloth collides with itself, and separate sheets collide
 with each other when they are parts of one mesh (one `addCloth` call); two `addCloth` cloths do not
 see each other. As in the reference, pairs closer than a query radius are listed at the start of
-every substep (on the GPU), listed pairs closer than `selfContactRadius` (2 mm) push each other
-apart with friction, and every update is clipped so that listed pairs cannot pass each other
-(Divide and Truncate).
+every substep (on the GPU) and again within it whenever a vertex has moved as far as that list
+allows, listed pairs closer than `selfContactRadius` (2 mm) push each other apart with friction,
+and every update is clipped so that listed pairs cannot pass each other (Divide and Truncate).
 
-- Detection runs once per substep, so the clipping is also a speed limit: 2.5 m/s at a 2 cm query
-  radius and 300 substeps a second. `selfContactQueryRadius` trades speed for more pairs; left at
-  0 it follows how fast the cloth and the sphere colliders move.
+- Cloth at rest needs one detection per substep; cloth in motion needs several, and they cost:
+  the dress demo's walk takes 22 ms a frame with cloth-cloth contact and 11 without.
+  `selfContactQueryRadius` trades detections for more pairs; left at 0 it follows how fast the
+  cloth moves.
 - Contact does not untangle cloth that already passed through itself.
 - Pinning a large share of the vertices makes the pretrained optimizer erratic.
 
 ## Performance
 
 One substep of 10 iterations at `dt = 1/300`, a sheet draping over a sphere, positions read back
-(ms, Apple M2):
+(ms, Apple M2). The first three columns are the reference network (width 96), the last the
+48-wide one the demos load:
 
-| vertices | float32 | float16 | float16 + contact |
-| -------: | ------: | ------: | ----------------: |
-|    1 089 |     7.1 |     5.6 |               5.9 |
-|    4 225 |    20.8 |    15.0 |              15.9 |
-|   16 641 |    72.9 |    56.5 |              59.9 |
+| vertices | float32 | float16 | float16 + contact | width 48, float16 |
+| -------: | ------: | ------: | ----------------: | ----------------: |
+|    1 089 |     7.1 |     5.6 |               5.9 |               3.0 |
+|    4 225 |    20.8 |    15.0 |              15.9 |               7.2 |
+|   16 641 |    72.9 |    56.5 |              59.9 |              20.8 |
+
+The remaining numbers in this section were measured with the reference network; with the 48-wide
+one the dress demo takes 11 ms a step at `high` and two sheets run at 0.87x (`docs/notes.md`).
 
 - Nearly all of the time is the network, and it grows with vertices x iterations. At 5 substeps
   of 5 iterations a frame, about a thousand vertices fit a 60 Hz frame on this machine.
@@ -202,7 +210,8 @@ One substep of 10 iterations at `dt = 1/300`, a sheet draping over a sphere, pos
 - Drawing shares the GPU with the solver: the same sheet ran at 0.98x real time in a small window
   and 0.83x at 1280 x 900.
 - A mesh collider costs one tree walk per cloth vertex per substep: 14.2 ms a substep over 6 000
-  triangles against 14.1 ms over an analytic sphere, 17.3 ms over a million.
+  triangles against 14.1 ms over an analytic sphere, 17.3 ms over a million. `triangleContact`
+  adds one walk per cloth triangle, 0.2 to 0.5 ms a frame of the dress demo.
 - The dress demo, with its 28 000-vertex character as the collider, takes 12.5 ms a step (17.8 ms
   before steps overlapped their readback, see `drape.step`).
 
@@ -228,9 +237,9 @@ One substep of 10 iterations at `dt = 1/300`, a sheet draping over a sphere, pos
   collider; the hands collide as mittens, and the arms are opened by a degree or two where a clip
   rests a hand closer to the thigh than the cloth needs. A T-shirt sewn from two flat panels can
   be worn over it, and both garments can be cut by dragging across them.
-- Known limits there: the shirt does not hold in the run, the shirt and the dress do not feel
-  each other (the drawing hides it with `layerGarments`), and cloth-cloth contact is off because
-  it limits the cloth to less than a running knee moves.
+- Known limits there: the shirt and the dress do not feel each other (the drawing hides it with
+  `layerGarments`), and cloth-cloth contact is off (`?contact=1` turns it on; it about doubles the
+  frame time while the character moves, more with the shirt).
 
 ## How it was checked
 
@@ -238,7 +247,7 @@ One substep of 10 iterations at `dt = 1/300`, a sheet draping over a sphere, pos
   the energy and contact gradients against finite differences, pair detection and the mesh
   collider's tree search against brute force, and drape tests.
 - `/?selftest`: the WebGPU solver against the CPU solver after two substeps, to 1.4e-7 m on a
-  pinned cloth on a sphere and 3.6e-7 m on two sheets in contact (the same 2 798 pairs).
+  pinned cloth on a sphere and 3.1e-7 m on two sheets in contact (the same 2 798 pairs).
 - The complete reference solver needs Linux and an NVIDIA GPU and was not run, so there is no
   end-to-end comparison of trajectories against it.
 
@@ -251,15 +260,18 @@ work is in [docs/notes.md](docs/notes.md).
   substep), with a bounding-volume hierarchy built in JavaScript and walked in WGSL instead of
   Warp's mesh queries. Inside or outside is read from the closest triangle's winding instead of
   ray parity, which is cheaper but needs consistently outward-facing triangles. The reference's
-  limit on how far a body may move per substep is not ported; the contact search radius grows with
-  the collider's speed instead.
-- Cloth-cloth contact: detection once per substep (hash grids instead of a BVH), and a one-ring
-  contact filter on coarse meshes (see "Cloth-cloth contact" in the notes).
+  limit on how far a body may move per substep is not ported.
+- Cloth-cloth contact: hash grids instead of a BVH, at most 8 detections before a substep's
+  iterations and one after each of them, and a one-ring contact filter on coarse meshes (see
+  "Cloth-cloth contact" in the notes).
 - Element gradients are gathered per vertex instead of scattered with atomics (WGSL has no float
   atomics).
 - Activations and dense weights are float16 where the device supports it, with float32 sums (the
   reference's fused kernels use float16 activations); float32 otherwise.
 - `velocitySmoothing` and `frictionStick` are additions (see "Stability" and "The demos").
+- `triangleContact` (an addition, off by default; the dress demo turns it on and halves its
+  collision margin) gives the centre of every cloth triangle the same contact with mesh colliders
+  as the vertices have: a hand or a knee no longer comes through the middle of a triangle.
 - `adaptiveStart` (off by default) is the reference's `initialization: adaptive`, taken from
   Vertex Block Descent: the first candidate of a substep leaves out the part of gravity that the
   vertex did not follow in the last substep, so cloth at rest on something starts where it rests.
@@ -273,14 +285,22 @@ work is in [docs/notes.md](docs/notes.md).
   cap it got in 5f9e94f: what an iteration hands on to the next is at most the distance Divide and
   Truncate allows a vertex per substep.
 - The contact rules for cloth between two parts of a collider (start-pose query, resting, opposed
-  surfaces), per-vertex margins and `placeColliders` are additions, as is everything in
+  surfaces, the side a point inside the collider came from), per-vertex margins and `placeColliders` are additions, as is everything in
   `demo/character.ts` (the dress, the mitten hands, the hand clearance).
 
 ## Weights
 
-`public/nedo-weights.bin` is the reference checkpoint `checkpoints/2026-12-05.pt` converted with
-`tools/convert_checkpoint.py`, unchanged apart from the file format. `?weights=<file in public/>`
-loads another file in either demo.
+Two networks are in `public/`, both converted with `tools/convert_checkpoint.py`:
+
+- `nedo-weights.bin` is the reference checkpoint `checkpoints/2026-12-05.pt` (width 96), unchanged
+  apart from the file format. The tests and `/?selftest` run on it.
+- `nedo-48.bin` is a network of half the width (118 KB), trained for this project with the
+  reference's training code and data, otherwise as released. The demos load it: a substep takes
+  about half the time and the dress, the walk and the run came out the same. It is worse where a
+  flat sheet lands flat on another (see the notes).
+
+`?weights=<file in public/>` loads another file in either demo; `?weights=nedo-weights.bin` is the
+original. Any width that is a multiple of 8 runs, at depth 1.
 
 ## Credits and license
 
@@ -288,7 +308,8 @@ three-drape is licensed under the Apache License 2.0 (see `LICENSE` and `NOTICE`
 
 It is derived from [NeDO](https://github.com/zhojyu/nedo), Apache-2.0, © Jingyu Zhou, Chenyang
 Zhou, Junjie Cao, Miles Macklin and Anka He Chen: the energies, the network and the contact model
-are ports of that code, and the pretrained checkpoint is theirs. According to the NeDO README the
+are ports of that code, and the pretrained checkpoint is theirs (`nedo-48.bin` was trained with
+their code on the same data). According to the NeDO README the
 checkpoint was trained on data from HOOD, ContourCraft and VTO-Dataset. If you use this in
 research, cite their work:
 

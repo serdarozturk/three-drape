@@ -425,12 +425,12 @@ export async function run(ui: Widget) {
   try {
     [drape, gltf] = await Promise.all([
       Drape.create({
-        weights: new URL(`${assets}${query.get('weights') ?? 'nedo-weights.bin'}`, location.href), // `?weights=` picks another file in public/
+        weights: new URL(`${assets}${query.get('weights') ?? 'nedo-48.bin'}`, location.href), // `?weights=` picks another file in public/
         backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
         // Air drag matters here: without it a kicked hem flies up over the character's back.
         // Cloth-cloth contact is off and has no switch here (`?contact=1` turns it on): it slows the
-        // dress down a lot, makes the skirt tremble, and it limits how far a vertex
-        // may move in a substep, so a running knee gets ahead of the skirt and pokes through it.
+        // dress down, more so with the shirt on. (It used to let the knees through the skirt as
+        // well: see "Knees through the skirt" in docs/notes.md.)
         // 180 substeps a second is the default: the network was trained at 300, which costs 5 substeps
         // a display frame instead of 3 and looked the same here (see README, "Dress on a character").
         params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: query.get('contact') === '1' },
@@ -1463,12 +1463,20 @@ export async function run(ui: Widget) {
   let animationControl = characterFolder.add(settings, 'animation', Object.keys(actions)).onChange(animate);
   characterFolder.add(settings, 'speed', 0, 1.5, 0.05).name('animation speed');
   characterFolder.add(settings, 'turn', -2, 2, 0.1).name('turn (rad/s)');
+  drape.params.triangleContact = query.get('triangles') !== '0';
   const marginControl = characterFolder.add(settings, 'margin', 0.002, 0.03, 0.001).name('collision margin')
     .onChange((margin: number) => colliders.forEach((collider) => (collider.margin = margin)));
   // Only cloth vertices collide, so a cloth triangle cuts across a knee by about d^2 / (8 R) for
   // edges of length d on a curve of radius R: a coarser dress needs a larger margin to hide that.
   // Under a shirt at least 12 mm: with 6 the arms came out of their sleeves in a long run.
-  const fitMargin = () => marginControl.setValue(Math.min(0.03, Math.max(settings.shirt ? 0.012 : 0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3))));
+  // With triangleContact the centres of the triangles collide as well and half of that is enough.
+  // It also has to be less: where a hand comes closer to the body than the two margins, the cloth
+  // on the body stands higher than the underside of the hand, and the hand pushes it along instead
+  // of passing over it (in the twist it took the skirt up with it, see docs/notes.md).
+  const fitMargin = () => {
+    const vertices = Math.max(settings.shirt ? 0.012 : 0.004, +(0.006 * (56 / settings.segments) ** 2).toFixed(3));
+    marginControl.setValue(Math.min(0.03, drape.params.triangleContact ? vertices / 2 : vertices));
+  };
   fitMargin();
   const dressFolder = gui.addFolder('dress');
   const segmentsControl = dressFolder.add(settings, 'segments', [32, 40, 56, 72, 96]).name('resolution').onChange(() => {
@@ -1538,6 +1546,8 @@ export async function run(ui: Widget) {
   // Off unless switched on here: cloth resting on the body holds on to it instead of creeping.
   materialFolder.add({ stick: !!drape.params.frictionStick }, 'stick').name('sticking friction')
     .onChange((on: boolean) => { drape.params.frictionStick = on; });
+  materialFolder.add({ triangles: !!drape.params.triangleContact }, 'triangles').name('triangle contact')
+    .onChange((on: boolean) => { drape.params.triangleContact = on; fitMargin(); });
   const windFolder = gui.addFolder('wind');
   const windControl = windFolder.add(settings, 'windX', -10, 10, 0.5).name('x (m/s)');
   windFolder.add(settings, 'windZ', -10, 10, 0.5).name('z (m/s)');

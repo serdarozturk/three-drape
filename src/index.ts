@@ -18,7 +18,7 @@ export { cutAlong, splitEdges } from './cut';
 export { layerGarments } from './layers';
 
 export interface DrapeOptions {
-  /** URL of nedo-weights.bin, its bytes, or already-parsed weights. */
+  /** URL of a weights file (nedo-48.bin, nedo-weights.bin), its bytes, or already-parsed weights. */
   weights: string | URL | ArrayBuffer | OptimizerWeights;
   /** 'auto' uses WebGPU when the browser has it and falls back to the (very slow) CPU solver. */
   backend?: 'auto' | 'webgpu' | 'cpu';

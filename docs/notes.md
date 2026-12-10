@@ -14,20 +14,15 @@ see each other. It has the reference's three parts:
   the query radius is listed, on the GPU (hash grids built and searched in compute shaders).
 - A penalty force between listed pairs closer than `selfContactRadius` (2 mm), with friction.
 - Divide and Truncate. Every position update is clipped so that listed pairs stop short of a plane
-  between them, and so that no vertex moves more than 0.425 query radii per substep. Pairs that
-  were not listed therefore cannot meet before the next detection.
+  between them, and so that no vertex moves more than 0.425 query radii from where it was at
+  the last detection. Pairs that were not listed therefore cannot meet before the next one.
 
-Two things differ from the reference. It re-detects in the middle of a substep as soon as a vertex
-uses up that allowance; here detection happens once per substep, so the allowance is also a
-speed limit: 2.5 m/s at the default 2 cm query radius and 300 substeps per second, less on fine
-meshes (the automatic radius is 0.6 mean edge lengths there) or with longer substeps; raise
-`selfContactQueryRadius` to trade speed for more pairs. The automatic radius also shrinks for slow
-cloth, down to 3 contact radii: it allows 1.5 times what the fastest vertex moved per substep in
-the last frame plus a gain of 0.3 m/s, so the limit rises from frame to frame as the cloth speeds up. A sphere moving faster than that limit
-would pass through the cloth it pushes, so the automatic radius grows with the fastest sphere, up
-to three times. In the demo scene the cloth stayed outside a sphere oscillating at up to 1.5 m/s;
-at 3 m/s one vertex got 2.5 mm inside (72 mm without the growth) while the pair count rose from
-4 000 to 64 000 and the frame time from 26 to 35 ms; at 6 m/s the sphere went through. And
+As in the reference, the pairs are detected again within a substep as soon as a vertex uses up
+that allowance (since 2026-12-11, see "A moving body against the cloth"; before that detection
+happened once per substep and the allowance was a speed limit). The automatic radius is 2 cm, or
+0.6 mean edge lengths on a finer mesh, and shrinks for slow cloth, down to 3 contact radii: it
+allows 1.5 times what the fastest vertex moved per substep in the last frame plus a gain of
+0.3 m/s; raise `selfContactQueryRadius` to trade detections for more pairs. One thing differs:
 the reference never pairs elements within two rings of each other; on a mesh whose edges are longer
 than six contact radii this port only skips pairs that share a vertex, because on a coarse mesh
 neighbouring triangles folding through each other is exactly what makes hard creases.
@@ -266,13 +261,15 @@ The flat panels are the cloth's rest shape; it starts wrapped around the body
 reads "Dressing"), so the T pose is never drawn; a notice in the middle of the scene says so, and
 that cuts made in the old clothes are gone. Under the shirt
 the dress keeps its bodice; where it comes through the shirt, `layerGarments` hides it. The shirt settles and holds standing and walking.
-It does not hold in the run: within some seconds an arm or a shoulder comes out through a sleeve or
+With vertices alone colliding it did not hold in the run: within some seconds an arm or a shoulder comes out through a sleeve or
 the neck, differently from one try to the next. Cloth caught between the upper arm and the ribs
 has no side to go to, and only cloth vertices collide with the body. What was tried: a smaller
 neck, shorter sleeves, pinning the shoulder seams next to the neck (kept), holding the upper arms
 17 degrees off the ribs (kept), a 12 mm collision margin (kept), a 4 instead of 12 mm contact
 radius (kept). On a grid coarser than 2.2 cm it failed sooner, so the shirt has the same grid at
-every quality (950 vertices; the frame went from 16 to 21 ms at `high`).
+every quality (950 vertices; the frame went from 16 to 21 ms at `high`). Since 2026-12-11 the
+demo collides triangle centres as well, at a 6 mm margin under the shirt, and the body stayed
+inside the shirt in a 9 s run (see "A moving body against the cloth").
 
 The shirt and the dress do not feel each other, so where a cut piece of the shirt hangs over the
 skirt, the skirt can come through it. This is hidden in the drawing, not solved, with
@@ -332,8 +329,8 @@ fit a 60 Hz frame, and `low` gains little over it because its wider collision ma
 collider query dearer.
 
 Changing the resolution also sets the collision margin, 6 mm at 56 segments and growing with the
-square of the edge length (12 mm at 40): only cloth vertices collide, so coarser cloth cuts
-deeper across a knee.
+square of the edge length (12 mm at 40): with only cloth vertices colliding, coarser cloth cuts
+deeper across a knee. With `triangleContact`, which the demo now turns on, it is half of that.
 
 Speed, on this machine (Apple GPU), per display frame at `high`, 56 segments (1820 simulated
 vertices): 38 ms at first, about 20 ms now. Where it went:
@@ -373,8 +370,8 @@ Measured with `bench()` from the console at 300 substeps a second, before the ha
 5 cm at rest): idle 6.0 cm and walk 5.7 cm, run 7.5 cm over 900 frames, walk in a 6 m/s wind
 10.1 cm. With cloth-cloth contact on, the run reached 21 cm and the knees came through the skirt:
 that contact limits how far a vertex may move in a substep, less than a running knee moves. It
-is off by default in this demo for that reason. Even with it off a knee can show through the
-skirt for a frame in the run, because only cloth vertices collide.
+was off by default in this demo for that reason, and stays off for what it costs (both since
+changed, see "A moving body against the cloth").
 
 ## How it was checked
 
@@ -432,3 +429,200 @@ each:
 No difference beyond what two runs of the same weights give, so the shipped weights stay. The
 converter no longer needs PyTorch (it reads the zip and the pickle itself and executes nothing
 from them); its output for `2026-12-05.pt` is byte for byte the shipped file.
+
+## Networks of other widths
+
+The loader, the CPU solver and the WGSL network took the pretrained network's width of 96 as
+given. They now read it from the weights file: any width that is a multiple of 8 runs, at depth 1
+(`&weights=` picks the file in the demos and in `/?selftest`). With the pretrained weights nothing
+changed: the tests and the GPU/CPU comparison give the same numbers as before.
+
+What a narrower network costs was first measured with random weights of width 48 (the cloth does
+nothing sensible with those; the GPU and the CPU still agree to 2e-4 mm after two substeps, with
+and without contact). One substep of 10 iterations, float16, ms:
+
+| vertices | width 96 | width 48 |
+| -------: | -------: | -------: |
+|    1 089 |      5.6 |      3.0 |
+|    4 225 |     15.0 |      7.2 |
+|   16 641 |     56.5 |     20.8 |
+
+About twice as fast, not the four times the dense layers alone would give: the rest of a substep
+does not shrink with the network. The dense kernel's shape (`DENSE_TILE`, `DENSE_OUTPUTS`) was
+tuned for width 96 and not again for 48.
+
+### A trained width-48 network (2026-12-10)
+
+Trained with the reference's training code at width 48, otherwise as released: 500 000 steps on an
+RTX 4060 Ti 16 GB. 29 142 weights (118 KB) against 113 574. It is `public/nedo-48.bin`, and
+the demos load it since these measurements; the tests and the self-test stay on the reference network. Each
+number below is one run on the MacBook, float16 unless said.
+
+| | width 96 (shipped) | width 48 |
+| --- | ---: | ---: |
+| `/?selftest` drape on the sphere, 2 s: max edge stretch | 10.9% | 10.9% (float32 11.0%) |
+| same, min sphere clearance | 1.81 mm | 1.81 mm |
+| sheet dropped on sheet, 1 s: upper sheet's highest point after landing | 2.1 mm (float32 4.4) PASS | 35.9 mm (float32 98.4) FAIL |
+| mesh collider sliding under the cloth: min clearance | 1.60 mm | 1.60 mm |
+| GPU vs CPU, two substeps, float32 | 1.8e-4 mm | 2.0e-4 mm |
+| one substep of 10 iterations, 4 225 vertices | 14.9 ms | 7.2 ms |
+| character, dress, walk 240 frames: longest edge, frame time | 10.1 cm, 12.0 ms | 11.7 cm, 8.4 ms |
+| character, dress, run 360 frames | 8.9 cm, 12.4 ms | 9.3 cm, 8.7 ms |
+| sheet demo, two sheets on the sphere: cloth updates per second | 34 | 50 |
+| same, rms speed at 9 s and 13 s | 0.002 mm/s | 0.001 mm/s |
+
+The narrower network drapes, dresses the character through walk and run and lets two sheets come
+to rest, at about two thirds of the frame time on the character and half the substep time on a
+sheet. Where it is worse is the self-test's sheet dropped flat on a sheet: the upper one is thrown
+back up after landing instead of settling within the second. The dress edge in walk is 1.6 cm
+longer, which is near what two runs of one network differ by. Seen by eye afterwards, on the same
+machine: no difference in the dress, the shirt or the sheets.
+Cloth updates per second, width 96 then 48: character at high detail with the garments cut 48-50
+and 58-62; dress and shirt with contact 27-30 and 38-42; two sheets pinned under the moving torus
+0.38-0.46x and 0.5-0.6x.
+
+#### Where the landing goes wrong
+
+The same landing on the CPU solver (`CpuSolver`, no GPU code involved), highest point of the upper
+sheet after landing, undamped, one run each:
+
+| | 5 iterations | 10 | 15 |
+| --- | ---: | ---: | ---: |
+| width 96, reference | 4.8 mm | | 1.9 mm |
+| width 96, reference's 2026-12-08 | 10.0 mm | | |
+| width 48, step 500 000 (shipped) | 147 mm | 1.9 mm | 1.9 mm |
+| width 48, step 490 000 / 450 000 / 400 000 / 300 000 | 40 / 5.5 / 7.5 / 56 mm | | |
+
+Dropped from 2, 6 and 12 cm instead of 3, at 5 iterations: width 96 gives 1.9, 5.5 and 2.8 mm;
+width 48 gives 1.9, 38 and 40 mm (step 450 000: 2.4, 76 and 33 mm).
+
+So it is not the WGSL port (the CPU solver does the same) and not one unlucky checkpoint: at the
+5 iterations the demos use, the 48-wide network has not solved a substep in which a whole flat
+sheet hits another at once, and the sheet is thrown up; the 96-wide one has. At 10 iterations the
+48-wide network lands as well as the 96-wide one does at 15. The demos' damping of 0.9 does not
+cure it (37 mm). Ten iterations at width 48 cost about what five cost at width 96.
+
+## A moving body against the cloth (2026-12-10, 2026-12-11)
+
+Three things were wrong on the character. With cloth-cloth contact (`?contact=1`) the knees came
+through the skirt in the run. A hand swinging into a skirt blown against it went in, stayed inside
+for the whole walk and lifted the skirt from within. And in two of the dances a hand took the
+skirt up with it.
+
+The measure used below: collider edges that pass through a cloth triangle, counted on the drawn
+frame and split into hands and arms, legs, and the rest (the pinned bodice). It is what one sees,
+the body in front of the cloth. Cloth vertices inside the collider say nothing: there were none in
+any of these cases. Dress at `high`, width-48 network, one run each unless said; rest edges are 5
+to 6 cm.
+
+### Cloth-cloth contact: detecting again within a substep
+
+Divide and Truncate keeps every vertex within a budget (0.85 x query radius / 2, a few
+millimetres) of where it was when the pairs were detected: within that distance no two parts of
+the cloth can meet that are not listed. Pairs were detected once per substep here, so the budget
+was a speed limit of about 1.5 m/s. A running leg or a swinging hand is faster: the cloth in front
+of it could not get out of its way.
+
+The solvers now do what the reference does. A vertex that reaches its budget asks for a new
+detection where the cloth is now and goes on from there, up to 8 times on the way to where the
+iterations start and once after every iteration but the last. On the GPU the truncation leaves the
+request in the candidate's fourth component, one small stage turns it into the workgroup counts of
+the snapshot and detection stages, and those are dispatched indirectly: nothing is read back, and
+nothing runs while the cloth stays within its budget.
+
+Hand and arm edges through the dress per frame, wind 10 m/s, in the order idle, run, walk, idle:
+
+| cloth-cloth contact on | run | walk | idle after |
+| --- | ---: | ---: | ---: |
+| one detection per substep | 0.3 to 0.7 | 170 to 626 | 584 to 661 |
+| detecting again | 1.5 to 7.1 | 11 to 16 | 7, then 0 |
+
+The cost, ms per frame of the dress alone (three substeps):
+
+| | walk | run |
+| --- | ---: | ---: |
+| no cloth-cloth contact | 10.8 | 11.7 |
+| contact, one detection per substep (the cloth stretches to 27 cm in the run) | 15.3 | 23.0 |
+| contact, detecting again | 22 | 25 to 28 |
+
+Dress and shirt with contact: 39 ms a frame in the dances, 48 in the run. A detection with its
+planes and truncation costs about 1.2 ms. The sheet scene at rest is unchanged (two sheets 0.87x,
+three 0.50x).
+
+### Triangle centres against a mesh collider
+
+Only cloth vertices collided with a mesh collider, so a knee showed through triangles stretched
+over it and a hand went in between the vertices. With `triangleContact` the centre of every cloth
+triangle gets a contact plane from the same query as the vertices and the same penalty and
+friction, shared equally among its three corners; the start of a substep lifts a triangle whose
+centre would begin inside the collider. It is the contact energy sampled at four points of a
+triangle instead of three. A frame of the dress costs 0.2 to 0.5 ms more.
+
+Without cloth-cloth contact (the demo's default), wind 10 m/s, edges through the dress per frame:
+
+| | run: legs | run: hands | walk: hands | idle after |
+| --- | ---: | ---: | ---: | ---: |
+| vertices alone, 6 mm margin | 3.4 to 4.6 | 4 to 19 | 77 to 139 | 101 to 151 |
+| with the centres, 3 mm margin | 0.5 to 0.7 | 2 to 3 | 15 to 19 | 4 |
+
+The option is off by default in the library. The dress demo turns it on (`?triangles=0` and a
+switch in its Advanced panel turn it off) and takes half the collision margin it derives for
+vertices alone.
+
+### The hand that took the skirt along
+
+In the twist the dancer presses a fist into the skirt at the hip and sweeps it sideways at 3 m/s.
+With triangle contact and the full margin the skirt went along, once up to shoulder height.
+Traced frame by frame: the cloth around the fist was up to 8 mm inside the hand's surface, and
+neighbouring samples had the normals of different faces of the hand, so the cloth was pushed out
+on several sides of it. Two things act on that:
+
+- The margin. With 12 mm on both the thigh and the hand, the cloth on the thigh stands higher
+  than the underside of the fist, and the fist pushes it along instead of passing over it. Twist,
+  triangle contact, no shirt, `medium`: 18 frames with an edge over 15 cm at 12 mm, 1 at 6 mm, 3
+  at 3 mm. With the centres colliding the samples are closer together and half the margin is
+  enough (3 mm at `high`, 6 under the shirt).
+- A sample that is inside the collider keeps the side it was on a substep ago (`before` in
+  `queryBody`): a surface it is behind and that faces away from its last contact normal is not
+  its contact while another is in reach. Without it the twist under a shirt came apart at 6 mm
+  (three runs of three); with it the longest edge is 18 to 19 cm.
+
+Dress and shirt, longest edge:
+
+| | twist: dress | twist: shirt | salsa: dress | salsa: shirt |
+| --- | ---: | ---: | ---: | ---: |
+| vertices alone, 12 mm, no contact | 12 cm | 8 | 8 | 7 |
+| centres, 12 mm, no contact | 24 (18 frames over 15) | 13 | 8 | 10 |
+| centres, 6 mm, no contact | 17 to 19 (2 to 6 frames) | 9 | 13 to 16 | 7 |
+| centres, 6 mm, contact, detecting again | 21 (8 frames) | 9 | 13 | 8 |
+
+Under the shirt the body stays inside it in a 9 s run at 6 mm (0.0 edges per frame through the
+sleeves, 0.1 through the torso); at 3 mm the torso shows (0.7).
+
+### Tried and taken out
+
+- Letting cloth next to a collider move as far as the collider does, on top of the budget (three
+  variants). It kept the knees in, and let those vertices pass pairs that were not listed: a
+  skirt slit open and blown about tied itself into knots. Detecting again replaces it.
+- The collider's vertices against the whole cloth triangle instead of its centre: no better on
+  the hand, for more work per triangle.
+- Putting a vertex back onto its collider plane after every truncation: fewer hand edges, and
+  several times as many cloth edges through cloth triangles.
+- Letting a pair's separating plane cut only the part of a step that goes towards it: a vertex
+  that keeps its sideways motion slides past the edge of the triangle the plane stands for.
+
+Two measuring mistakes, as a warning: a count of "skirt vertices inside the body" took in the
+hands at hip height, not the knees; and a body query on the posed collider has to pass
+`start = end = 1`, otherwise it walks the tree with the boxes of the pose before and reports
+vertices inside fast limbs that are not there.
+
+### Known limits
+
+- The contact with a mesh collider is sampled: vertices and triangle centres, one closest surface
+  each, found once per substep. The margin and the remembered side make up for that.
+- With triangle contact the twist still stretches the skirt more than vertices alone do (17 to
+  21 cm against 12).
+- Detecting again is expensive on a moving garment; its cost is being worked on.
+
+The reference's commits after 8 December (a launch size on the CPU, a Warp graph kept alive, the
+README) change nothing that is used here.

@@ -327,7 +327,7 @@ function sphereMesh(radius: number, centre: number[], rings: number, segments: n
       const current = Float64Array.from(sheet, (v) => v + 0.02 * random());
       const inertial = Float64Array.from(sheet, (v) => v + 0.02 * random());
       const params = { ...DEFAULT_PARAMS, contactRadius: 0.05 };
-      const contacts = bodyContacts(rest, current, params.contactRadius);
+      const contacts = bodyContacts(rest, current, params.contactRadius, model.faces);
       const input = {
         model, params, material: { ...DEFAULT_MATERIAL, friction: 0 }, colliders: [], x, inertial, current, body: contacts,
       };
@@ -344,9 +344,11 @@ function sphereMesh(radius: number, centre: number[], rings: number, segments: n
         largest = Math.max(largest, Math.abs(gradient[i]));
       }
       const touching = contacts.hit.reduce((sum, hit) => sum + hit, 0);
-      check('mesh collider gradient matches finite differences', error / largest < 1e-5 && withBody > without && touching > 5,
+      const centres = contacts.faceHit.reduce((sum, hit) => sum + hit, 0);
+      check('mesh collider gradient matches finite differences', error / largest < 1e-5 && withBody > without && touching > 5 && centres > 5,
         `max error ${error.toExponential(2)} against gradient magnitude ${largest.toExponential(2)}, ` +
-        `${touching} of ${model.vertexCount} vertices near the mesh, contact energy ${(withBody - without).toExponential(2)}`);
+        `${touching} of ${model.vertexCount} vertices and ${centres} of ${model.faceCount} triangle centres near the mesh, ` +
+        `contact energy ${(withBody - without).toExponential(2)}`);
     }
   }
 

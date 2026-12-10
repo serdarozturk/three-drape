@@ -42,7 +42,7 @@ export async function run() {
   const result: Record<string, unknown> = { done: false };
   Object.assign(window, { drapeSelftest: result });
   try {
-    const weights = await loadWeights('/nedo-weights.bin');
+    const weights = await loadWeights(`/${new URLSearchParams(location.search).get('weights') ?? 'nedo-weights.bin'}`); // `&weights=` picks another file in public/
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
     const f16 = adapter?.features.has('shader-f16') ?? false;
     const device = await adapter?.requestDevice({ requiredFeatures: f16 ? ['shader-f16'] : [] });
@@ -67,7 +67,7 @@ export async function run() {
     const start = Float32Array.from(model.rest, (v, i) => v + 0.002 * Math.sin(i * 1.7));
     // The query radius is given: the automatic one follows the cloth's speed, which the two backends
     // measure differently (the GPU from its readbacks), and the budget of a step follows the radius.
-    const params = { ...DEFAULT_PARAMS, adaptiveStart: true, frictionStick: true, selfContactQueryRadius: 0.02, dt: 1 / 120, iterations: 4, wind: [1.5, 0, 0.5] as [number, number, number], damping: 0.5, velocitySmoothing: 0.2 };
+    const params = { ...DEFAULT_PARAMS, adaptiveStart: true, frictionStick: true, triangleContact: true, selfContactQueryRadius: 0.02, dt: 1 / 120, iterations: 4, wind: [1.5, 0, 0.5] as [number, number, number], damping: 0.5, velocitySmoothing: 0.2 };
     for (const half of precisions) {
     const cpu = new CpuSolver(model, weights, start);
     const gpu = await GpuSolver.create(device, model, weights, start, half);

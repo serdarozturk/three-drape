@@ -69,7 +69,7 @@
         </div>
         <pre class="code"><code><span class="k">import</span> { Drape } <span class="k">from</span> <span class="s">'three-drape'</span>;
 
-<span class="k">const</span> drape = <span class="k">await</span> Drape.create({ weights: <span class="s">'/nedo-weights.bin'</span> });
+<span class="k">const</span> drape = <span class="k">await</span> Drape.create({ weights: <span class="s">'/nedo-48.bin'</span> });
 <span class="k">const</span> cloth = <span class="k">await</span> drape.addCloth(mesh, { pin: (p) =&gt; p.y &gt; 1.9 });
 drape.addPlane();         <span class="c">// ground at y = 0</span>
 drape.addMesh(character); <span class="c">// any mesh, skinned or animated</span>

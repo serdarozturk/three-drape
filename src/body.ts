@@ -233,9 +233,16 @@ function closestOnTriangle(a: number[], b: number[], c: number[], p: number[], o
  * Where several triangles are equally close (the point is nearest to a shared edge or corner), the
  * one facing the point most squarely decides the side. `resting` turns on the two rules for cloth
  * between two parts of the collider (see BODY_RESTING and BODY_OPPOSED).
+ *
+ * `before` is the normal of the point's contact a substep ago, if it had one. A point that is
+ * inside the collider leaves it the way it came: a surface it is behind and that faces away from
+ * `before` is not its contact while there is another in reach. Without this a point that a fast
+ * or thin part has overtaken is nearest to the part's far side and is pushed out there, while
+ * its neighbours are pushed back out of the near side: the cloth ends up around the part, and a
+ * hand swung through a skirt took the skirt with it.
  */
 export function queryBody(frame: BodyFrame, p: number[], reach: number, out: Float64Array, useTree = true,
-                          resting = 0): boolean {
+                          resting = 0, before?: ArrayLike<number>): boolean {
   const { body, from, to, start, end } = frame;
   const { faces, boxes, links, margins, nodeMargins } = body;
   let bestSq = reach * reach, bestFacing = -1, found = false;
@@ -254,6 +261,9 @@ export function queryBody(frame: BodyFrame, p: number[], reach: number, out: Flo
   // The nearest surface that faces the other way from the nearest of all (see BODY_OPPOSED).
   const opposite = new Float64Array(11);
   let nearestClose = false, hasOpposite = false, oppositeSq = 0;
+  // The nearest surface the point may not leave through (see `before`), its contact if there is no other.
+  const barred = new Float64Array(11);
+  let hasBarred = false, barredSq = bestSq;
   // The signed distances add up to the width of the gap. The two sides of a thin part also face
   // away from each other, but the point is behind one of them by more than it is in front of the other.
   const opposes = (a: Float64Array, b: Float64Array) =>
@@ -284,6 +294,14 @@ export function queryBody(frame: BodyFrame, p: number[], reach: number, out: Flo
     }
     candidate[9] = distance > 1e-7 ? side * distance : 0;
     candidate[10] = margin;
+    if (before && candidate[9] < 0 && candidate[3] * before[0] + candidate[4] * before[1] + candidate[5] * before[2] < 0) {
+      if (distanceSq < barredSq && distance - margin < near) {
+        barredSq = distanceSq;
+        barred.set(candidate);
+        hasBarred = true;
+      }
+      return;
+    }
     const close = resting > 0 && distance - margin <= resting;
     if (close && along > 0 && facing > RESTING_FACING && distanceSq < restingSq) {
       restingSq = distanceSq;
@@ -315,8 +333,8 @@ export function queryBody(frame: BodyFrame, p: number[], reach: number, out: Flo
     }
   };
   const finish = () => {
-    if (!found && !rests) return false;
-    let chosen = rests ? rested : nearest;
+    if (!found && !rests && !hasBarred) return false;
+    let chosen = rests ? rested : found ? nearest : barred;
     let margin = chosen[10];
     const other = rests && found && opposes(rested, nearest) ? nearest : hasOpposite && opposes(opposite, chosen) ? opposite : null;
     if (other) {

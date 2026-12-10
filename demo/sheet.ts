@@ -66,7 +66,7 @@ export async function run() {
   let drape: Drape;
   try {
     drape = await Drape.create({
-      weights: new URL(`${import.meta.env.BASE_URL}${query.get('weights') ?? 'nedo-weights.bin'}`, location.href), // `?weights=` picks another file in public/
+      weights: new URL(`${import.meta.env.BASE_URL}${query.get('weights') ?? 'nedo-48.bin'}`, location.href), // `?weights=` picks another file in public/
       backend: settings.backend as 'auto' | 'webgpu' | 'cpu',
       // frictionStick: without it the cloth lying on the ground went on sliding at over a millimetre
       // a second for half a minute after it had landed (see the README).

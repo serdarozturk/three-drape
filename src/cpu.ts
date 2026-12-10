@@ -6,11 +6,10 @@
  */
 import type { ClothModel } from './model';
 import type { OptimizerWeights } from './weights';
-import { ContactTracker, contactSettings, edgeLengths, stepScaleCap } from './contact';
+import { ContactTracker, START_ROUNDS, contactSettings, edgeLengths, stepScaleCap } from './contact';
 import { BODY_RESTING, BODY_START_GAP, bodyReach, queryBody, type BodyFrame } from './body';
 import { ColliderKind, DIVERGENCE_GUARD, MIN_LOG_SCALE, type ColliderData, type Material, type SolverBackend, type SolverParams } from './types';
 
-const W = 96;
 const LN_EPS = 1e-5;
 const TINY = 1.1754943508222875e-38;
 
@@ -37,19 +36,80 @@ export interface EnergyInputs {
 export interface BodyContacts {
   hit: Uint8Array;
   planes: Float64Array;
+  /** The same for the centre of every cloth triangle (see `bodyContacts`); empty without `faces`. */
+  faceHit: Uint8Array;
+  facePlanes: Float64Array;
 }
 
-/** Look up every vertex's contact plane against the mesh colliders, from the start-of-substep positions. */
-export function bodyContacts(frame: BodyFrame, positions: Float64Array, contactRadius: number): BodyContacts {
-  const count = positions.length / 3;
-  const contacts: BodyContacts = { hit: new Uint8Array(count), planes: new Float64Array(count * 9) };
+/**
+ * Look up the contact plane against the mesh colliders of every vertex and, given the cloth's
+ * `faces`, of the centre of every triangle, from the start-of-substep positions. A collider is
+ * rounder than a coarse cloth, and narrower in places than a cloth triangle: with the vertices
+ * alone a knee comes through a triangle stretched over it and a hand passes between vertices
+ * into a skirt. The centres make it the triangles that collide, at three times the lookups.
+ */
+export function bodyContacts(frame: BodyFrame, positions: Float64Array, contactRadius: number, faces?: Uint32Array,
+                             previous?: BodyContacts): BodyContacts {
+  const count = positions.length / 3, faceCount = faces ? faces.length / 3 : 0;
+  const contacts: BodyContacts = {
+    hit: new Uint8Array(count), planes: new Float64Array(count * 9),
+    faceHit: new Uint8Array(faceCount), facePlanes: new Float64Array(faceCount * 9),
+  };
   const reach = bodyReach(contactRadius, frame.travel, frame.body.maxMargin);
+  // The normal a point's contact had a substep ago (see queryBody).
+  const before = (hit: Uint8Array | undefined, planes: Float64Array | undefined, i: number) =>
+    hit && planes && hit[i] ? planes.subarray(9 * i + 3, 9 * i + 6) : undefined;
   for (let v = 0; v < count; v++) {
     const found = queryBody(frame, [positions[3 * v], positions[3 * v + 1], positions[3 * v + 2]], reach,
-      contacts.planes.subarray(9 * v, 9 * v + 9), true, BODY_RESTING * contactRadius);
+      contacts.planes.subarray(9 * v, 9 * v + 9), true, BODY_RESTING * contactRadius, before(previous?.hit, previous?.planes, v));
     contacts.hit[v] = found ? 1 : 0;
   }
+  for (let f = 0; f < faceCount; f++) {
+    const i = 3 * faces![3 * f], j = 3 * faces![3 * f + 1], k = 3 * faces![3 * f + 2];
+    const centre = [0, 1, 2].map((c) => (positions[i + c] + positions[j + c] + positions[k + c]) / 3);
+    const found = queryBody(frame, centre, reach, contacts.facePlanes.subarray(9 * f, 9 * f + 9), true, BODY_RESTING * contactRadius,
+      before(previous?.faceHit, previous?.facePlanes, f));
+    contacts.faceHit[f] = found ? 1 : 0;
+  }
   return contacts;
+}
+
+/**
+ * Penalty and friction of a point at p, which began the substep at c, against the contact plane
+ * at plane[at..at + 5] that moves by m during the substep; h is the slide the point carries over
+ * (see `frictionStick`). Adds the gradient to `force` and returns the energy.
+ */
+function touchPlane(params: SolverParams, friction: number, epsilon: number,
+  px: number, py: number, pz: number, cx: number, cy: number, cz: number,
+  plane: ArrayLike<number>, at: number, mx: number, my: number, mz: number,
+  hx: number, hy: number, hz: number, force: Float64Array) {
+  const radius = params.contactRadius;
+  const nx = plane[at + 3], ny = plane[at + 4], nz = plane[at + 5];
+  const gap = (px - plane[at]) * nx + (py - plane[at + 1]) * ny + (pz - plane[at + 2]) * nz;
+  const penetration = Math.max(radius - gap, 0);
+  const load = params.contactStiffness * (penetration / radius) * penetration;
+  if (!(load > 0)) return 0;
+  let energy = load * penetration / 3;
+  force[0] -= load * nx; force[1] -= load * ny; force[2] -= load * nz;
+  // Friction against the collider's own motion.
+  const rx = px - cx - mx + hx, ry = py - cy - my + hy, rz = pz - cz - mz + hz;
+  const along = rx * nx + ry * ny + rz * nz;
+  const sx = rx - along * nx, sy = ry - along * ny, sz = rz - along * nz;
+  const slip = Math.hypot(sx, sy, sz);
+  const frictionLoad = friction * load;
+  const ratio = Math.min(slip / epsilon, 1);
+  let derivative = frictionLoad;
+  if (slip < epsilon) {
+    energy += frictionLoad * slip * ratio * (1 - ratio / 3);
+    derivative = frictionLoad * ratio * (2 - ratio);
+  } else {
+    energy += frictionLoad * (slip - epsilon / 3);
+  }
+  if (slip > 0) {
+    const s = derivative / slip;
+    force[0] += s * sx; force[1] += s * sy; force[2] += s * sz;
+  }
+  return energy;
 }
 
 function stretchCoefficients(material: Material) {
@@ -83,9 +143,8 @@ export function evaluateEnergy(input: EnergyInputs, gradient?: Float64Array): nu
   const { mu, bulk, slope } = stretchCoefficients(material);
   const dt2 = params.dt * params.dt;
   const [gx, gy, gz] = params.gravity;
-  const radius = params.contactRadius;
   const epsilon = params.frictionEps * params.dt;
-  const plane = new Float64Array(6);
+  const plane = new Float64Array(6), force = new Float64Array(3);
   let energy = 0;
   gradient?.fill(0);
 
@@ -95,39 +154,14 @@ export function evaluateEnergy(input: EnergyInputs, gradient?: Float64Array): nu
     const dx = x[o] - inertial[o], dy = x[o + 1] - inertial[o + 1], dz = x[o + 2] - inertial[o + 2];
     energy += mass * (dx * dx + dy * dy + dz * dz) / (2 * dt2);
     energy -= mass * (gx * x[o] + gy * x[o + 1] + gz * x[o + 2]);
-    let tx = mass * dx / dt2 - mass * gx, ty = mass * dy / dt2 - mass * gy, tz = mass * dz / dt2 - mass * gz;
-
-    const touch = (plane: ArrayLike<number>, at: number, mx: number, my: number, mz: number) => {
-      const nx = plane[at + 3], ny = plane[at + 4], nz = plane[at + 5];
-      const gap = (x[o] - plane[at]) * nx + (x[o + 1] - plane[at + 1]) * ny + (x[o + 2] - plane[at + 2]) * nz;
-      const penetration = Math.max(radius - gap, 0);
-      const load = params.contactStiffness * (penetration / radius) * penetration;
-      if (!(load > 0)) return;
-      energy += load * penetration / 3;
-      tx -= load * nx; ty -= load * ny; tz -= load * nz;
-      // Friction against the collider's own motion.
-      const held = input.carried;
-      const rx = x[o] - current[o] - mx + (held ? held[o] : 0);
-      const ry = x[o + 1] - current[o + 1] - my + (held ? held[o + 1] : 0);
-      const rz = x[o + 2] - current[o + 2] - mz + (held ? held[o + 2] : 0);
-      const along = rx * nx + ry * ny + rz * nz;
-      const sx = rx - along * nx, sy = ry - along * ny, sz = rz - along * nz;
-      const slip = Math.hypot(sx, sy, sz);
-      const frictionLoad = material.friction * load;
-      const ratio = Math.min(slip / epsilon, 1);
-      let derivative = frictionLoad;
-      if (slip < epsilon) {
-        energy += frictionLoad * slip * ratio * (1 - ratio / 3);
-        derivative = frictionLoad * ratio * (2 - ratio);
-      } else {
-        energy += frictionLoad * (slip - epsilon / 3);
-      }
-      if (slip > 0) {
-        const s = derivative / slip;
-        tx += s * sx; ty += s * sy; tz += s * sz;
-      }
-    };
+    force[0] = mass * dx / dt2 - mass * gx; force[1] = mass * dy / dt2 - mass * gy; force[2] = mass * dz / dt2 - mass * gz;
     if (params.contactStiffness !== 0) {
+      const held = input.carried;
+      const hx = held ? held[o] : 0, hy = held ? held[o + 1] : 0, hz = held ? held[o + 2] : 0;
+      const touch = (plane: ArrayLike<number>, at: number, mx: number, my: number, mz: number) => {
+        energy += touchPlane(params, material.friction, epsilon, x[o], x[o + 1], x[o + 2], current[o], current[o + 1], current[o + 2],
+          plane, at, mx, my, mz, hx, hy, hz, force);
+      };
       for (const c of colliders) {
         if (c.kind === ColliderKind.None) continue;
         colliderPlane(c, current[o], current[o + 1], current[o + 2], plane);
@@ -136,7 +170,25 @@ export function evaluateEnergy(input: EnergyInputs, gradient?: Float64Array): nu
       const body = input.body;
       if (body?.hit[v]) touch(body.planes, 9 * v, body.planes[9 * v + 6], body.planes[9 * v + 7], body.planes[9 * v + 8]);
     }
-    if (gradient) { gradient[o] = tx; gradient[o + 1] = ty; gradient[o + 2] = tz; }
+    if (gradient) { gradient[o] = force[0]; gradient[o + 1] = force[1]; gradient[o + 2] = force[2]; }
+  }
+
+  // Triangle centres against the mesh colliders (see `bodyContacts`); a third of it goes to each corner.
+  const touching = input.body;
+  if (params.contactStiffness !== 0 && touching?.faceHit.length) {
+    for (let f = 0; f < model.faceCount; f++) {
+      if (!touching.faceHit[f]) continue;
+      const i = 3 * model.faces[3 * f], j = 3 * model.faces[3 * f + 1], k = 3 * model.faces[3 * f + 2];
+      const at = 9 * f, planes = touching.facePlanes;
+      force.fill(0);
+      energy += touchPlane(params, material.friction, epsilon,
+        (x[i] + x[j] + x[k]) / 3, (x[i + 1] + x[j + 1] + x[k + 1]) / 3, (x[i + 2] + x[j + 2] + x[k + 2]) / 3,
+        (current[i] + current[j] + current[k]) / 3, (current[i + 1] + current[j + 1] + current[k + 1]) / 3, (current[i + 2] + current[j + 2] + current[k + 2]) / 3,
+        planes, at, planes[at + 6], planes[at + 7], planes[at + 8], 0, 0, 0, force);
+      if (gradient) {
+        for (const corner of [i, j, k]) for (let c = 0; c < 3; c++) gradient[corner + c] += force[c] / 3;
+      }
+    }
   }
 
   // Membrane stretching.
@@ -292,6 +344,7 @@ function widen(weights: OptimizerWeights, name: string): Float64Array {
 function layerNorm(gamma: Float64Array, beta: Float64Array, input: Float64Array, inOffset: number,
                    output: Float64Array, outOffset: number) {
   let mean = 0;
+  const W = gamma.length;
   for (let k = 0; k < W; k++) mean += input[inOffset + k];
   mean /= W;
   let variance = 0;
@@ -308,7 +361,7 @@ function layerNorm(gamma: Float64Array, beta: Float64Array, input: Float64Array,
 export function networkUpdate(weights: OptimizerWeights, model: ClothModel, gradient: Float64Array,
                               history: History, maxLogScale = Infinity): Float64Array {
   const t = (name: string) => widen(weights, name);
-  const n = model.vertexCount;
+  const n = model.vertexCount, W = weights.width;
   const raw = new Float64Array(gradient);
   let peak = 0;
   for (let v = 0; v < n; v++) {
@@ -431,6 +484,8 @@ export class CpuSolver implements SolverBackend {
   private before: Float64Array;
   /** The slide each vertex carries over to the next substep (see `frictionStick`). */
   private carried: Float64Array;
+  /** The mesh collider contacts of the substep before (see `before` in queryBody). */
+  private lastBody?: BodyContacts;
   history: History;
   readonly contacts: ContactTracker;
   private meanEdge: number;
@@ -444,6 +499,7 @@ export class CpuSolver implements SolverBackend {
     this.velocity = new Float64Array(positions.length);
     this.before = new Float64Array(model.vertexCount);
     this.carried = new Float64Array(positions.length);
+    this.lastBody = undefined;
     this.pinTargets = Float64Array.from(positions);
     this.history = initialHistory(model.vertexCount, weights.initialScale);
   }
@@ -456,24 +512,27 @@ export class CpuSolver implements SolverBackend {
     for (let i = 0; i < n * 3; i++) inertial[i] = this.positions[i] + params.dt * damping * this.velocity[i];
     addWind(model, params, material, this.positions, this.velocity, inertial);
     this.constrain(inertial);
-    // Contact pairs are detected at the start of every substep, as the WebGPU solver does (the
-    // reference instead re-detects whenever a vertex uses up its budget, even mid-substep).
+    // Contact pairs are detected at the start of every substep, and again within it whenever a
+    // vertex has reached its budget (see REFRESH in contact.ts).
     let contacts: ContactTracker | undefined;
-    let budget = 0;
+    let budget = 0, radius = 0;
+    const sticking = !!params.frictionStick && params.selfContactStiffness !== 0;
     if (params.selfContact) {
       contacts = this.contacts;
       let fastest = 0;
       for (let i = 0; i < n * 3; i += 3) fastest = Math.max(fastest, Math.hypot(this.velocity[i], this.velocity[i + 1], this.velocity[i + 2]));
-      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius, colliders,
+      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius,
         fastest * params.dt, params.dt);
       contacts.rings = settings.rings;
       budget = settings.budget;
-      contacts.detect(this.positions, settings.radius, !!params.frictionStick && params.selfContactStiffness !== 0);
+      radius = settings.radius;
+      contacts.detect(this.positions, radius, sticking);
     } else {
       this.contacts.reset();
     }
     const dat = contacts && params.selfContactTruncation ? contacts : undefined;
-    const body = frame && params.contactStiffness !== 0 ? bodyContacts(frame, this.positions, params.contactRadius) : undefined;
+    const body = frame && params.contactStiffness !== 0 ? bodyContacts(frame, this.positions, params.contactRadius, params.triangleContact ? model.faces : undefined, this.lastBody) : undefined;
+    this.lastBody = body;
     // Targets inside a mesh collider are moved out of it (see BODY_START_GAP).
     if (body) {
       for (let v = 0; v < n; v++) {
@@ -483,6 +542,45 @@ export class CpuSolver implements SolverBackend {
         const lift = Math.max(BODY_START_GAP * params.contactRadius - gap, 0);
         for (let c = 0; c < 3; c++) inertial[3 * v + c] += lift * p[3 + c];
       }
+      // And so are triangles whose centre would start inside it: each corner moves by what the
+      // deepest of its triangles lacks. The other two corners are taken without the wind, which
+      // is what the WebGPU solver has at hand there.
+      const plain = new Float64Array(n * 3);
+      for (let v = 0; v < n; v++) {
+        for (let c = 0; c < 3; c++) {
+          plain[3 * v + c] = model.pinned[v] ? inertial[3 * v + c] : this.positions[3 * v + c] + params.dt * damping * this.velocity[3 * v + c];
+        }
+        if (!body.hit[v] || model.pinned[v]) continue;
+        const p = body.planes.subarray(9 * v, 9 * v + 6);
+        const gap = (plain[3 * v] - p[0]) * p[3] + (plain[3 * v + 1] - p[1]) * p[4] + (plain[3 * v + 2] - p[2]) * p[5];
+        const lift = Math.max(BODY_START_GAP * params.contactRadius - gap, 0);
+        for (let c = 0; c < 3; c++) plain[3 * v + c] += lift * p[3 + c];
+      }
+      const lifts = new Float64Array(n * 3);
+      for (let v = 0; v < n; v++) {
+        if (model.pinned[v]) continue;
+        let most = 0;
+        for (let e = model.vertexFaceOffsets[v]; e < model.vertexFaceOffsets[v + 1]; e++) {
+          const f = model.vertexFaces[e] >> 2;
+          if (!body.faceHit[f]) continue;
+          const p = body.facePlanes.subarray(9 * f, 9 * f + 6);
+          let gap = 0;
+          for (let c = 0; c < 3; c++) {
+            let centre = 0;
+            for (let corner = 0; corner < 3; corner++) {
+              const w = model.faces[3 * f + corner];
+              centre += w === v ? inertial[3 * v + c] : plain[3 * w + c];
+            }
+            gap += (centre / 3 - p[c]) * p[3 + c];
+          }
+          const lift = BODY_START_GAP * params.contactRadius - gap;
+          if (lift > most) {
+            most = lift;
+            for (let c = 0; c < 3; c++) lifts[3 * v + c] = lift * p[3 + c];
+          }
+        }
+      }
+      for (let i = 0; i < n * 3; i++) inertial[i] += lifts[i];
     }
     const start = Float64Array.from(inertial);
     const pull = Math.hypot(...params.gravity);
@@ -496,7 +594,15 @@ export class CpuSolver implements SolverBackend {
         for (let c = 0; c < 3; c++) start[3 * v + c] += fall * down[c];
       }
     }
-    const candidate = dat ? dat.truncate(start, this.positions) : start;
+    let candidate: Float64Array = start;
+    if (dat) {
+      candidate = this.positions;
+      for (let round = 0; round < START_ROUNDS; round++) {
+        candidate = dat.truncate(start, candidate);
+        if (!dat.refresh) break;
+        dat.detect(candidate, radius, sticking);
+      }
+    }
     const gradient = new Float64Array(n * 3);
     const maxLogScale = stepScaleCap(params.selfContact, budget, this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius);
     const input: EnergyInputs = {
@@ -525,6 +631,8 @@ export class CpuSolver implements SolverBackend {
         }
       }
       const next = dat ? dat.truncate(proposed, candidate) : proposed;
+      // The pairs the next iteration works with; the last iteration's are the ones settled below.
+      if (dat?.refresh && iteration + 1 < params.iterations) dat.detect(next, radius, sticking);
       const applied = new Float64Array(n * 3);
       for (let i = 0; i < n * 3; i++) applied[i] = next[i] - candidate[i];
       candidate.set(next);

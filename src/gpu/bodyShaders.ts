@@ -4,9 +4,9 @@
  * (closest point, outward normal, the point's motion during the substep) for the gradient stage.
  */
 import { BODY_OPPOSED, BODY_RESTING, RESTING_FACING, STACK_SIZE } from '../body';
-import { PARAMS, WORKGROUP } from './shaders';
+import { ELEMENTS, PARAMS, WORKGROUP } from './shaders';
 
-export const bodyQueryShader = PARAMS + /* wgsl */ `
+export const bodyQueryShader = PARAMS + ELEMENTS + /* wgsl */ `
 // A node's box at one pose. link: the triangle count in the top 8 bits (0: an inner node) and the
 // first triangle, or the first of the two adjacent children, in the rest. margin: the largest
 // margin among the node's triangles.
@@ -21,6 +21,7 @@ struct Node { lo: vec3f, link: u32, hi: vec3f, margin: f32 }
 @group(0) @binding(5) var<storage, read> bodyNodes: array<Node>;
 @group(0) @binding(6) var<storage, read> bodyNodes1: array<Node>;
 @group(0) @binding(7) var<storage, read_write> bodyContact: array<vec4f>;
+@group(0) @binding(8) var<storage, read> faces: array<Face>;
 
 /** How far along from pose A to pose B the collider is at the start of the substep. */
 fn blend() -> f32 { return select(params.bodyStart, 1.0 - params.bodyStart, params.bodyOn > 1.5); }
@@ -81,8 +82,15 @@ fn closestOnTriangle(a: vec3f, b: vec3f, c: vec3f, p: vec3f) -> Closest {
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
-  if (i >= params.vertexCount) { return; }
-  let p = pos[i].xyz;
+  if (i >= params.vertexCount + params.faceCount) { return; }
+  // Triangles only with triangleContact; without it they have no contact.
+  if (i >= params.vertexCount && params.triangles < 0.5) { bodyContact[4u * i] = vec4f(0.0); return; }
+  // The vertices, then the centre of every triangle (see bodyContacts in src/cpu.ts).
+  var p = pos[min(i, params.vertexCount - 1u)].xyz;
+  if (i >= params.vertexCount) {
+    let corners = faces[i - params.vertexCount].idx;
+    p = (pos[corners.x].xyz + pos[corners.y].xyz + pos[corners.z].xyz) / 3.0;
+  }
   let span = (params.bodyEnd - params.bodyStart) * select(1.0, -1.0, params.bodyOn > 1.5);
   let at = blend();
   var bestSq = params.bodyReach * params.bodyReach;
@@ -99,6 +107,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var restingSq = restingLimit * restingLimit;
   var rests = false;
   var rested = nearest;
+  // The normal of the point's contact a substep ago, read before this substep's is written (see
+  // 'before' in queryBody): a surface the point is behind and that faces away from it is barred.
+  let remembered = bodyContact[4u * i].w > 0.5;
+  let before = bodyContact[4u * i + 1u].xyz;
+  var barred = nearest;
+  var barredSq = bestSq;
+  var hasBarred = false;
   // The nearest surface that faces the other way from the nearest of all (see BODY_OPPOSED).
   var opposite = nearest;
   var hasOpposite = false;
@@ -169,6 +184,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let marginB = vec3f(bodyTo[face.x].w, bodyTo[face.y].w, bodyTo[face.z].w);
       let offset = dot(hit.bary, select(marginB, marginA, params.bodyOn > 1.5));
       let candidate = Candidate(hit.point, side, span * (hit.bary.x * da + hit.bary.y * db + hit.bary.z * dc), signed, offset);
+      if (remembered && signed < 0.0 && dot(side, before) < 0.0) {
+        if (distanceSq < barredSq && distance - offset < near) {
+          barredSq = distanceSq;
+          barred = candidate;
+          hasBarred = true;
+        }
+        continue;
+      }
       let close = distance - offset <= resting;
       if (close && along > 0.0 && facing > ${RESTING_FACING} && distanceSq < restingSq) {
         restingSq = distanceSq;
@@ -202,6 +225,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   var chosen = nearest;
   if (rests) { chosen = rested; }
+  if (!found && !rests && hasBarred) {
+    chosen = barred;
+    found = true;
+  }
   var other = opposite;
   var pinched = hasOpposite && opposes(opposite, chosen);
   if (rests && found && opposes(rested, nearest)) {
