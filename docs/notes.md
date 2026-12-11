@@ -502,6 +502,33 @@ sheet hits another at once, and the sheet is thrown up; the 96-wide one has. At 
 48-wide network lands as well as the 96-wide one does at 15. The demos' damping of 0.9 does not
 cure it (37 mm). Ten iterations at width 48 cost about what five cost at width 96.
 
+#### Width 64 (2026-12-11)
+
+Trained the same way at width 64 (51 142 weights, 206 KB; not in the repository). One run each,
+float16, the three networks measured in one session.
+
+The landing above, on the CPU solver with the self-test's window (highest point of the upper sheet
+from 0.2 s after it lands), dropped from 3, 6 and 12 cm:
+
+| | 5 iterations | 10 iterations |
+| --- | ---: | ---: |
+| width 96, reference | 3.9, 2.4, 4.4 mm | 2.0, 1.9, 1.9 mm |
+| width 64 | 70, 7.9, 150 mm | 1.9, 1.9, 1.9 mm |
+| width 48 | 30, 91, 51 mm | 2.4, 9.7, 2.0 mm |
+
+On the character and the sheets:
+
+| | width 96 | width 64 | width 48 |
+| --- | ---: | ---: | ---: |
+| dress at `high`, walk 240 frames: frame time, longest edge | 16.7 ms, 10.7 cm | 13.5 ms, 10.9 cm | 10.8 ms, 11.6 cm |
+| dress at `high`, run 360 frames | 17.4 ms, 11.0 cm | 14.4 ms, 11.4 cm | 11.8 ms, 14.6 cm |
+| two sheets on the sphere, 16 s after the drop | 0.57x | 0.63x | 0.77x |
+
+Width 64 does not buy back the landing at 5 iterations: it is thrown up as the 48-wide one is, and
+lands like the reference at 10. Its training loss ends where the 48-wide one's does (median of the
+last tenth 0.19 against 0.18). It costs a quarter more than width 48 on the dress, so the demos
+stay on 48.
+
 ## A moving body against the cloth (2026-12-10, 2026-12-11)
 
 Three things were wrong on the character. With cloth-cloth contact (`?contact=1`) the knees came
@@ -548,6 +575,18 @@ The cost, ms per frame of the dress alone (three substeps):
 Dress and shirt with contact: 39 ms a frame in the dances, 48 in the run. A detection with its
 planes and truncation costs about 1.2 ms. The sheet scene at rest is unchanged (two sheets 0.87x,
 three 0.50x).
+
+Leaving out Divide and Truncate (`selfContactTruncation: false`: listed pairs only push each other
+apart, nothing detects again) is not the cheap way out (2026-12-11). Dress at `high`, no wind, idle,
+walk, run, walk:
+
+| | walk: frame time | run | cloth edges through cloth after each stretch | pairs |
+| --- | ---: | ---: | ---: | ---: |
+| with truncation | 23.3 ms | 27.5 ms | 0, 0, 0 | 8 000 to 10 000 |
+| without | 23.8 to 26.0 ms | 29.8 ms | 2 100, 7 000, 10 200 | 50 000 to 195 000 |
+
+The skirt passes through itself in the first walk and never comes apart again; the folds that
+pile up are listed as pairs and cost what the detections saved.
 
 ### Triangle centres against a mesh collider
 
