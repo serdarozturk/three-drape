@@ -164,6 +164,36 @@ export async function run() {
       log(`${label(half)}: self-contact, sheet dropped on sheet, 1 s: sheets rest at least ${(gap * 1000).toFixed(2)} mm apart, upper sheet never above ` +
         `${(highest2 * 1000).toFixed(2)} mm after landing, ${crossings} intersections ${ok ? 'PASS' : 'FAIL'}`);
       gpu2.dispose();
+
+      // Part of the upper sheet moves faster than a budget per substep, so the pairs are detected
+      // again within the substeps (see REFRESH in src/contact.ts).
+      const pushed = new Float32Array(rest.length);
+      for (let v = count; v < 2 * count; v++) {
+        const along = Math.min(Math.max((rest[3 * v] + 0.05) / 0.1, 0), 1);
+        pushed.set([5 * along * along * (3 - 2 * along), 0.6 * along, 0], 3 * v);
+      }
+      const cpu3 = new CpuSolver(layered, weights, wrinkled);
+      const gpu3 = await GpuSolver.create(device, layered, weights, wrinkled, half);
+      cpu3.reset(wrinkled, pushed);
+      gpu3.reset(wrinkled, pushed);
+      const before = cpu3.contacts.version;
+      for (let s = 0; s < 2; s++) {
+        cpu3.step(contactParams, DEFAULT_MATERIAL, floor);
+        await gpu3.step(contactParams, DEFAULT_MATERIAL, floor);
+      }
+      const got3 = await gpu3.readPositions();
+      let worst3 = 0, moved3 = 0;
+      for (let i = 0; i < got3.length; i++) {
+        worst3 = Math.max(worst3, Math.abs(got3[i] - cpu3.positions[i]));
+        moved3 = Math.max(moved3, Math.abs(cpu3.positions[i] - wrinkled[i]));
+      }
+      const cpuDetections = cpu3.contacts.version - before;
+      const same3 = gpu3.contacts.count === cpu3.contacts.count && gpu3.detections === cpuDetections && cpuDetections > 2;
+      result[`partialAgreement-${label(half)}`] = { maxErrorMm: worst3 * 1000, movedMm: moved3 * 1000, pairs: gpu3.contacts.count, cpuPairs: cpu3.contacts.count, detections: gpu3.detections, cpuDetections };
+      log(`${label(half)}: self-contact with detections within the substeps (${gpu3.detections}, cpu ${cpuDetections}; ${gpu3.contacts.count} pairs, cpu ${cpu3.contacts.count}), ` +
+        `gpu vs cpu after two substeps: max difference ${(worst3 * 1000).toExponential(2)} mm (moved up to ${(moved3 * 1000).toFixed(3)} mm) ` +
+        `${worst3 < (half ? HALF_TOLERANCE : 1e-3) * moved3 && same3 ? 'PASS' : 'FAIL'}`);
+      gpu3.dispose();
       }
     }
 

@@ -634,7 +634,74 @@ vertices had reached their budget in the walk and 160 in the run (`solver.reache
 still none is repeated. The whole cloth is searched again for the twentieth of it that moves
 fast.
 
+#### Detecting again only where the cloth moved: tried and taken out
+
+The obvious answer to that, and it does not pay. A detection within a substep took a new snapshot
+only of the vertices that had used half their budget; pairs with no such vertex were kept, and
+only the others were searched for (a renewed vertex against all triangles, a triangle with one
+against a grid of the vertices, an edge with one against all 27 cells). The list is the same as a
+whole detection over the mixed snapshot would give, which is what the CPU solver did, and
+`/?selftest` agreed on it (the same detections and pairs, 1.2e-3 mm apart after moving 31 mm).
+Dress at `high` with contact, one run each:
+
+| | walk, ms per frame | run | detections per substep | vertices renewed per detection | query, ms per substep (walk) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole cloth (as it is) | 22.4 | 25.7 | 3.5, 4.4 | 1 820 | 1.92 |
+| vertices past half their budget | 22.4 to 23.6 | 24.5 to 27.3 | 3.4, 4.1 | 340, 455 | 2.16 |
+| the same, query over a packed list of the rows | 24.5 | 27.6 | 3.5, 4.3 | 350 | 2.68 |
+| only vertices at their budget | 31.3 | 33.8 | 6.6, 7.2 | 39 | 4.02 |
+
+A query that looks for the pairs of 35 vertices takes as long as one for all 1 820. Timed apart
+from the simulation (the same stage run again without writing its pairs): 0.65 ms for those 35
+vertices, against 0.55 ms for the whole cloth and 0.01 ms for none. An edge's row walked about
+380 candidates in its 27 buckets to find a handful of pairs (0.18 ms for the walk alone, 0.3 ms
+for the exact tests of those within reach). The cells were 7.8 cm wide for edges of 2.6 cm,
+because a cell had to hold the query radius (1.6 cm) and the longest edge (5 cm at rest, times
+1.25).
+
+So on this GPU (Apple, Metal) fewer rows bought nothing. Measured on that one GPU only. The
+partial detection is out of the code again; the self-test case that makes the pairs be detected
+again within a substep stayed.
+
+Of three runs of `/?selftest` afterwards, one failed the float16 landing test by a hair (the
+sheets 0.99 mm apart against a limit of 1 mm; 1.8 to 2.0 mm in the other runs). The order in
+which pairs are listed differs from run to run, and with it the rounding.
+
 At `medium` (940 vertices) the walk with contact takes 16.0 ms a frame and the run 18.1.
+
+#### Fewer candidates in the query
+
+What a detection's query costs, walking dress at `high`, milliseconds per detection, one run each
+unless a range is given:
+
+| | query |
+| --- | ---: |
+| as it was: a vertex looks at 27 cells of 4.7 cm, an edge at 14 of 7.8 cm | 0.52 to 0.61 |
+| the same, one GPU thread per row and cell instead of per row | 0.56 |
+| cells half as wide, a third as wide (misses pairs: for the timing only) | 0.38, 0.30 |
+| the cells within reach of the row, 4.7 cm wide | 0.52 |
+| the same, 3.1 cm, 2.3 cm, 1.6 cm | 0.48, 0.62, 0.87 |
+| 4.7 cm, own triangles and edges turned away first | 0.44 |
+| the same, 3.8 cm, 3.1 cm, 2.7 cm | 0.42, 0.42, 0.47 |
+
+- Handing each row's cells to threads of their own changed nothing, so the query as a whole is
+  not waiting for its longest row; the 35 vertices above were.
+- Fewer candidates do help, but a fixed block of 27 cells cannot have them: its cells must be as
+  wide as the reach. Now a triangle or an edge is in the grid by its centre as before, the cells
+  are two thirds of the reach (the query radius plus half the longest edge), and a row looks at
+  the cells within the reach of its own bounding box, an edge only at its own cell and those
+  after it. Smaller cells than that cost more in cells looked up than they save in candidates.
+- A vertex's six triangles and the ten edges that share an end with an edge are always within
+  reach and never pairs. They were turned away only after their corners had been read.
+
+A fit to these runs: a candidate walked costs about 0.2 ns, a cell looked up 0.4 ns, and about
+0.25 ms of the 0.55 was neither, that is the exact tests and what they read.
+
+Frames without the timing passes, old and new in one session: the walk 21.6 and 21.9 ms before,
+20.5, 20.5 and 20.6 after; the run 24.3 and 24.8 before, 23.4, 23.4, 23.8, 24.4 and 24.6 after,
+and once 30.4 with the skirt bunched into twice the pairs (19 071). The pairs are the same ones:
+`/?selftest` finds the CPU's 2 798 and 2 878. A detection is now about 0.42 ms of query, 0.08 of
+grids and 0.11 of packing, three to four times a substep, and it is that count which costs.
 
 ### Triangle centres against a mesh collider
 

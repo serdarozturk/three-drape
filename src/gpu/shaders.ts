@@ -27,7 +27,7 @@ struct Params {
   bulk: f32, slope: f32, bendStiffness: f32, friction: f32,
   contactRadius: f32, contactStiffness: f32, frictionEpsilon: f32, freeCount: f32,
   clothRadius: f32, clothStiffness: f32, datBudget: f32, truncation: f32,
-  queryRadius: f32, cellFace: f32, cellEdge: f32, rings: f32, // cell*: 1 / cell size of the contact grids
+  queryRadius: f32, cell: f32, reach: f32, rings: f32, // cell: 1 / cell size of the contact grids; reach: see queryShader
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
   fallStep: f32, stick: f32, maxLogScale: f32, triangles: f32, // fallStep: |g| dt² with the adaptive start, else 0; stick: 1 with frictionStick; maxLogScale: see stepScaleCap; triangles: 1 with triangleContact

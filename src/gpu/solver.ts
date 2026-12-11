@@ -6,7 +6,7 @@ import { bodyQueryShader } from './bodyShaders';
 import {
   blockPrefixShader, blockSumShader, compactShader, contactGatherShader, contactLayout, gridBuildShader,
   carryShader, pairForceShader, pairPlaneShader, pairSettleShader, queryShader, truncateShader, type ContactLayout,
-  REFRESH_ARGS, REFRESH_BYTES, gridClearShader, refreshArgs, refreshPairsShader, refreshShader, snapshotShader,
+  CELLS_PER_REACH, REFRESH_ARGS, REFRESH_BYTES, gridClearShader, refreshArgs, refreshPairsShader, refreshShader, snapshotShader,
 } from './contactShaders';
 import {
   ColliderKind, MAX_COLLIDERS,
@@ -573,9 +573,9 @@ export class GpuSolver implements SolverBackend {
       params.selfContactRadius, params.selfContactStiffness,
       params.selfContact && params.selfContactTruncation ? settings.budget : 1e15,
       params.selfContactTruncation ? 1 : 0,
-      // Two centres within reach of each other differ by at most the query radius plus half an
-      // edge per triangle or edge involved, along every axis; cells are at least that large.
-      settings.radius, 1 / ((settings.radius + 0.5 * longest) * 1.001), 1 / ((settings.radius + longest) * 1.001),
+      // The cells of the contact grids, and how far a row looks for the centres of its pairs
+      // (see queryShader), with room for rounding.
+      settings.radius, CELLS_PER_REACH / ((settings.radius + 0.5 * longest) * 1.001), (settings.radius + 0.5 * longest) * 1.001,
       settings.rings,
       frame?.start ?? 0, frame?.end ?? 0, frame ? bodyReach(params.contactRadius, frame.travel, frame.body.maxMargin) : 0, frame ? 2 - this.bodyLatest : 0,
       params.adaptiveStart ? Math.hypot(...params.gravity) * params.dt * params.dt : 0, params.frictionStick ? 1 : 0,

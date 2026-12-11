@@ -19,6 +19,13 @@ import type { ClothModel } from '../model';
 import { DAT_GAMMA, EDGE_EPS, REFRESH_AT } from '../contact';
 import { HEALTHY, PARAMS, WORKGROUP } from './shaders';
 
+/**
+ * Cells of the contact grids per reach (the query radius plus half the longest edge, see
+ * `queryShader`). Smaller cells hold fewer triangles and edges that are out of reach, and take
+ * more looking up; between 1.25 and 1.5 a detection is quickest, by about a twentieth over 1.
+ */
+export const CELLS_PER_REACH = 1.5;
+
 /** Rows per block of the prefix sum. */
 const BLOCK = 64;
 
@@ -301,12 +308,12 @@ fn faceCell(t: vec4u) -> vec3i {
   let a = pos[t.x].xyz;
   let b = pos[t.y].xyz;
   let c = pos[t.z].xyz;
-  return vec3i(floor(0.5 * (min(a, min(b, c)) + max(a, max(b, c))) * params.cellFace));
+  return vec3i(floor(0.5 * (min(a, min(b, c)) + max(a, max(b, c))) * params.cell));
 }
 
 /** Cell of an edge: by its midpoint. */
 fn edgeCell(e: vec2u) -> vec3i {
-  return vec3i(floor(0.5 * (pos[e.x].xyz + pos[e.y].xyz) * params.cellEdge));
+  return vec3i(floor(0.5 * (pos[e.x].xyz + pos[e.y].xyz) * params.cell));
 }
 `;
 
@@ -356,10 +363,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 /**
- * Per vertex and per edge: find its pairs and append each to the rows of both sides. A vertex
- * looks at the 27 cells around it; an edge only at its own cell and the 13 after it, so that each
- * pair of edges is found once (within a cell: by the edge with the lower index). `counts` must be
- * zero beforehand and ends up holding each row's pair count, which can exceed the row capacity.
+ * Per vertex and per edge: find its pairs and append each to the rows of both sides. `counts` must
+ * be zero beforehand and ends up holding each row's pair count, which can exceed the row capacity.
+ *
+ * Triangles and edges are in the grid by their centres. The centre of one that is within the query
+ * radius is no further away, along any axis, than the radius, half its own extent and half the
+ * extent of what asks. `params.reach` is the radius plus half the longest edge, so a vertex looks
+ * at the cells within the reach of itself and an edge at those within the reach of its bounding
+ * box: far fewer than a fixed block of cells that are each a reach or more wide.
  */
 export const queryShader = (layout: ContactLayout) => PARAMS + constants(layout) + FACE + GRID_INPUTS + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> heads: array<u32>;
@@ -380,6 +391,8 @@ fn near(a: u32, b: u32) -> bool {
 }
 
 fn vertexTriangle(v: u32, t: vec4u) -> bool {
+  // A vertex's own triangles are always within reach: turn them away before their corners are read.
+  if (v == t.x || v == t.y || v == t.z) { return false; }
   let radiusSq = params.queryRadius * params.queryRadius;
   let p = pos[v].xyz;
   let a = pos[t.x].xyz;
@@ -393,6 +406,8 @@ fn vertexTriangle(v: u32, t: vec4u) -> bool {
 }
 
 fn edgeEdge(first: vec2u, second: vec2u) -> bool {
+  // Likewise the edges that share an end with this one.
+  if (first.x == second.x || first.x == second.y || first.y == second.x || first.y == second.y) { return false; }
   let radiusSq = params.queryRadius * params.queryRadius;
   let a0 = pos[first.x].xyz;
   let a1 = pos[first.y].xyz;
@@ -415,9 +430,49 @@ fn append(row: u32, other: u32) {
 }
 
 const BALL_SLACK = 1.001;
+/** The most cells a row looks at along an axis, less one: what two reaches come to, and a bound when positions are not finite. */
+const MAX_SPAN = ${Math.ceil(4 * CELLS_PER_REACH)};
 
-fn neighbourCell(cell: vec3i, n: u32) -> vec3i {
-  return cell + vec3i(vec3u(n % 3u, (n / 3u) % 3u, n / 9u)) - 1;
+/** A vertex at p against the triangles of cell c. */
+fn vertexCell(row: u32, p: vec3f, c: vec3i) {
+  var at = heads[bucketOf(c, 0u)];
+  while (at != 0u) {
+    let face = at - 1u;
+    let item = cells[face];
+    at = u32(item.at.w);
+    // Different cells can share a bucket; keep only the cell that was asked for.
+    if (any(item.at.xyz != c)) { continue; }
+    // Out of reach of the triangle's ball (with room for rounding): not a pair.
+    let reach = (item.ball.w + params.queryRadius) * BALL_SLACK;
+    let away = p - item.ball.xyz;
+    if (dot(away, away) >= reach * reach) { continue; }
+    if (vertexTriangle(row, faces[face].idx)) {
+      append(row, face);
+      append(N + face, row);
+    }
+  }
+}
+
+/** An edge against the edges of cell c; in its own cell (home) only against those after it. */
+fn edgeCellPairs(own: u32, edge: vec2u, middle: vec3f, half: f32, c: vec3i, home: bool) {
+  var at = heads[bucketOf(c, 1u)];
+  while (at != 0u) {
+    let other = at - 1u - F;
+    let item = cells[at - 1u];
+    at = u32(item.at.w);
+    if (any(item.at.xyz != c) || (home && other <= own)) { continue; }
+    let reach = (item.ball.w + half) * BALL_SLACK;
+    let away = middle - item.ball.xyz;
+    if (dot(away, away) >= reach * reach) { continue; }
+    // Lower edge index first, as the CPU reference does.
+    let theirs = edges[other];
+    var hit: bool;
+    if (own < other) { hit = edgeEdge(edge, theirs); } else { hit = edgeEdge(theirs, edge); }
+    if (hit) {
+      append(NF + own, other);
+      append(NF + other, own);
+    }
+  }
 }
 
 @compute @workgroup_size(${WORKGROUP})
@@ -425,50 +480,33 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let row = gid.x;
   if (row < N) {
     let p = pos[row].xyz;
-    let cell = vec3i(floor(p * params.cellFace));
-    for (var n = 0u; n < 27u; n++) {
-      let c = neighbourCell(cell, n);
-      var at = heads[bucketOf(c, 0u)];
-      while (at != 0u) {
-        let face = at - 1u;
-        let item = cells[face];
-        at = u32(item.at.w);
-        // Different cells can share a bucket; keep only the cell that was asked for.
-        if (any(item.at.xyz != c)) { continue; }
-        // Out of reach of the triangle's ball (with room for rounding): not a pair.
-        let reach = (item.ball.w + params.queryRadius) * BALL_SLACK;
-        let away = p - item.ball.xyz;
-        if (dot(away, away) >= reach * reach) { continue; }
-        if (vertexTriangle(row, faces[face].idx)) {
-          append(row, face);
-          append(N + face, row);
-        }
+    let low = vec3i(floor((p - params.reach) * params.cell));
+    let span = clamp(vec3i(floor((p + params.reach) * params.cell)) - low, vec3i(0), vec3i(MAX_SPAN));
+    for (var z = 0; z <= span.z; z++) {
+      for (var y = 0; y <= span.y; y++) {
+        for (var x = 0; x <= span.x; x++) { vertexCell(row, p, low + vec3i(x, y, z)); }
       }
     }
   } else if (row >= NF && row < ROWS) {
+    // Each pair of edges is found once, from the edge whose cell comes first in (z, y, x) order:
+    // an edge looks at its own cell and at those after it.
     let own = row - NF;
     let edge = edges[own];
-    let cell = edgeCell(edge);
-    let middle = 0.5 * (pos[edge.x].xyz + pos[edge.y].xyz);
-    let half = 0.5 * distance(pos[edge.x].xyz, pos[edge.y].xyz) + params.queryRadius;
-    for (var n = 13u; n < 27u; n++) {
-      let c = neighbourCell(cell, n);
-      var at = heads[bucketOf(c, 1u)];
-      while (at != 0u) {
-        let other = at - 1u - F;
-        let item = cells[at - 1u];
-        at = u32(item.at.w);
-        if (any(item.at.xyz != c) || (n == 13u && other <= own)) { continue; }
-        let reach = (item.ball.w + half) * BALL_SLACK;
-        let away = middle - item.ball.xyz;
-        if (dot(away, away) >= reach * reach) { continue; }
-        // Lower edge index first, as the CPU reference does.
-        let theirs = edges[other];
-        var hit: bool;
-        if (own < other) { hit = edgeEdge(edge, theirs); } else { hit = edgeEdge(theirs, edge); }
-        if (hit) {
-          append(row, other);
-          append(NF + other, own);
+    let a = pos[edge.x].xyz;
+    let b = pos[edge.y].xyz;
+    let middle = 0.5 * (a + b);
+    let half = 0.5 * distance(a, b) + params.queryRadius;
+    // No edge is taken to be longer than the longest the cells allow for.
+    let extent = min(0.5 * abs(b - a), vec3f(params.reach)) + params.reach;
+    let low = vec3i(floor((middle - extent) * params.cell));
+    let span = clamp(vec3i(floor((middle + extent) * params.cell)) - low, vec3i(0), vec3i(MAX_SPAN));
+    let cell = clamp(edgeCell(edge) - low, vec3i(0), span);
+    for (var z = cell.z; z <= span.z; z++) {
+      let level = z == cell.z;
+      for (var y = select(0, cell.y, level); y <= span.y; y++) {
+        let ahead = level && y == cell.y;
+        for (var x = select(0, cell.x, ahead); x <= span.x; x++) {
+          edgeCellPairs(own, edge, middle, half, low + vec3i(x, y, z), ahead && x == cell.x);
         }
       }
     }

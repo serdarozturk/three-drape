@@ -182,7 +182,7 @@ allows, listed pairs closer than `selfContactRadius` (2 mm) push each other apar
 and every update is clipped so that listed pairs cannot pass each other (Divide and Truncate).
 
 - Cloth at rest needs one detection per substep; cloth in motion needs several, and they cost:
-  the dress demo's walk takes 22 ms a frame with cloth-cloth contact and 11 without.
+  the dress demo's walk takes 21 ms a frame with cloth-cloth contact and 11 without.
   `selfContactQueryRadius` trades detections for more pairs; left at 0 it follows how fast the
   cloth moves.
 - Contact does not untangle cloth that already passed through itself.
