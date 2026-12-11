@@ -427,10 +427,11 @@ export async function run(ui: Widget) {
       Drape.create({
         weights: new URL(`${assets}${query.get('weights') ?? 'nedo-48.bin'}`, location.href), // `?weights=` picks another file in public/
         backend: (query.get('backend') ?? 'auto') as 'auto' | 'webgpu' | 'cpu',
+        profile: query.get('profile') === '1', // for measuring: see `profiling` in src/gpu/solver.ts
         // Air drag matters here: without it a kicked hem flies up over the character's back.
         // Cloth-cloth contact is off and has no switch here (`?contact=1` turns it on): it slows the
-        // dress down, more so with the shirt on. (It used to let the knees through the skirt as
-        // well: see "Knees through the skirt" in docs/notes.md.)
+        // dress down, more so with the shirt on (see "A moving body against the cloth" in
+        // docs/notes.md).
         // 180 substeps a second is the default: the network was trained at 300, which costs 5 substeps
         // a display frame instead of 3 and looked the same here (see README, "Dress on a character").
         params: { dt: 1 / Number(query.get('rate') ?? 180), iterations: 5, damping: 0.9, velocitySmoothing: 0.045, windDrag: 1, selfContact: query.get('contact') === '1' },

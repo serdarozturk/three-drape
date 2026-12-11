@@ -588,6 +588,54 @@ walk, run, walk:
 The skirt passes through itself in the first walk and never comes apart again; the folds that
 pile up are listed as pairs and cost what the detections saved.
 
+### Where a substep's time goes (2026-12-11)
+
+The WebGPU solver can time itself: on a device with the `timestamp-query` feature
+(`Drape.create({ profile: true })`, `?profile=1` in the dress demo), setting `solver.profiling`
+encodes a substep as one compute pass per group of stages and adds up their GPU time by name in
+`solver.profile`. The passes cost a little themselves (a frame takes 28 ms instead of 23), so the
+shares count, not the sum. `solver.detections` counts the detections.
+
+Dress at `high` (1 820 vertices, 3 substeps a frame), width-48 network, ms per substep:
+
+| | walk, no cloth-cloth contact | walk, contact | run, contact |
+| --- | ---: | ---: | ---: |
+| collider query, start of the substep | 0.83 | 0.84 | 1.12 |
+| network, 5 iterations | 1.94 | 1.86 | 1.85 |
+| energy gradients | 0.18 | 0.18 | 0.18 |
+| detection: query | | 2.34 | 3.29 |
+| detection: grids, packing the pairs | | 0.55 | 0.63 |
+| pair forces | | 0.43 | 0.44 |
+| separating planes, truncation | 0.03 | 0.78 | 0.85 |
+| detections per substep | | 3.5 | 4.4 |
+
+With contact, detecting the pairs is two fifths of the substep and its query stage alone costs
+more than the network. What the query spends its time on, in the walk:
+
+| | query, ms per substep |
+| --- | ---: |
+| as it was | 2.39 |
+| cells too small to hold a candidate (27 and 14 empty buckets per row) | 0.16 |
+| every candidate walked and turned away at once | 1.16 |
+| with a bounding ball per item (now) | 1.92 |
+
+So it is the candidates: about 1 ms to walk the buckets' lists and 0.8 ms for the exact tests of
+those that survive. A triangle's or edge's bounding ball is now stored with its link in the
+bucket, and a candidate out of its reach is dropped without reading its vertices (the pairs are
+the same; `/?selftest` agrees with the CPU on the same 2 798). That took a fifth off the query
+and 1 ms off the frame (23.2 to 22.4 ms in the walk, 26.7 to 25.7 in the run).
+
+A wider query radius does not buy fewer detections: at 3 cm the detections fall from 3.4 to 1.8 a
+substep and the pairs rise from 9 000 to 99 000 (neighbours of neighbours on a 5 cm mesh), and the
+frame takes 35 ms.
+
+Who asks for the detections: when one is repeated within a substep, about 80 of the 1 820
+vertices had reached their budget in the walk and 160 in the run (`solver.reached`); standing
+still none is repeated. The whole cloth is searched again for the twentieth of it that moves
+fast.
+
+At `medium` (940 vertices) the walk with contact takes 16.0 ms a frame and the run 18.1.
+
 ### Triangle centres against a mesh collider
 
 Only cloth vertices collided with a mesh collider, so a knee showed through triangles stretched

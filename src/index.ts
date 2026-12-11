@@ -33,6 +33,8 @@ export interface DrapeOptions {
    */
   precision?: 'auto' | 'float32' | 'float16';
   params?: Partial<SolverParams>;
+  /** For measuring: ask for the timestamp-query feature, which the WebGPU solver's `profiling` needs. */
+  profile?: boolean;
 }
 
 export interface ClothOptions {
@@ -422,6 +424,7 @@ export class Drape {
     if (!device && wanted !== 'cpu') {
       const adapter = await globalThis.navigator?.gpu?.requestAdapter({ powerPreference: 'high-performance' });
       const features: GPUFeatureName[] = adapter?.features.has('shader-f16') && options.precision !== 'float32' ? ['shader-f16'] : [];
+      if (options.profile && adapter?.features.has('timestamp-query')) features.push('timestamp-query');
       device = (await adapter?.requestDevice({ requiredFeatures: features })) ?? null;
       if (!device && wanted === 'webgpu') throw new Error('three-drape: WebGPU is not available in this browser');
       if (!device) console.warn('three-drape: WebGPU is not available; using the CPU solver, which is only usable for tiny meshes');

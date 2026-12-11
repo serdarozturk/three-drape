@@ -311,6 +311,8 @@ fn edgeCell(e: vec2u) -> vec3i {
 `;
 
 const GRID_INPUTS = /* wgsl */ `
+/** A triangle or edge in its bucket: its cell and the next item + 1, and a ball around it (centre, radius). */
+struct Cell { at: vec4i, ball: vec4f }
 @group(0) @binding(1) var<storage, read> pos: array<vec4f>;
 @group(0) @binding(2) var<storage, read> faces: array<Face>;
 @group(0) @binding(3) var<storage, read> edges: array<vec2u>;
@@ -318,11 +320,13 @@ const GRID_INPUTS = /* wgsl */ `
 
 /**
  * Per triangle and edge (item = face, or F + edge): link it into its bucket. `heads` holds item + 1
- * of each bucket's first element and must be zero beforehand; `cells[item]` = (cell, next + 1).
+ * of each bucket's first element and must be zero beforehand; `cells[item]` = (cell, next + 1) and
+ * the item's bounding ball. The query meets many times more candidates than pairs, and the ball,
+ * read along with the link, turns most of them away without a look at their vertices.
  */
 export const gridBuildShader = (layout: ContactLayout) => PARAMS + constants(layout) + FACE + GRID_INPUTS + /* wgsl */ `
 @group(0) @binding(4) var<storage, read_write> heads: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> cells: array<vec4i>;
+@group(0) @binding(5) var<storage, read_write> cells: array<Cell>;
 ${GRID}
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -330,14 +334,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (item >= ROWS - N) { return; }
   var cell: vec3i;
   var bucket: u32;
+  var ball: vec4f;
   if (item < F) {
-    cell = faceCell(faces[item].idx);
+    let t = faces[item].idx;
+    let a = pos[t.x].xyz;
+    let b = pos[t.y].xyz;
+    let c = pos[t.z].xyz;
+    let low = min(a, min(b, c));
+    let high = max(a, max(b, c));
+    cell = faceCell(t);
     bucket = bucketOf(cell, 0u);
+    ball = vec4f(0.5 * (low + high), 0.5 * distance(low, high));
   } else {
-    cell = edgeCell(edges[item - F]);
+    let e = edges[item - F];
+    cell = edgeCell(e);
     bucket = bucketOf(cell, 1u);
+    ball = vec4f(0.5 * (pos[e.x].xyz + pos[e.y].xyz), 0.5 * distance(pos[e.x].xyz, pos[e.y].xyz));
   }
-  cells[item] = vec4i(cell, i32(atomicExchange(&heads[bucket], item + 1u)));
+  cells[item] = Cell(vec4i(cell, i32(atomicExchange(&heads[bucket], item + 1u))), ball);
 }
 `;
 
@@ -349,7 +363,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
  */
 export const queryShader = (layout: ContactLayout) => PARAMS + constants(layout) + FACE + GRID_INPUTS + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> heads: array<u32>;
-@group(0) @binding(5) var<storage, read> cells: array<vec4i>;
+@group(0) @binding(5) var<storage, read> cells: array<Cell>;
 @group(0) @binding(6) var<storage, read> adj: array<u32>;
 @group(0) @binding(7) var<storage, read_write> counts: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> scratch: array<u32>;
@@ -400,6 +414,8 @@ fn append(row: u32, other: u32) {
   if (k < params.rowCapacity) { scratch[row * params.rowCapacity + k] = other; }
 }
 
+const BALL_SLACK = 1.001;
+
 fn neighbourCell(cell: vec3i, n: u32) -> vec3i {
   return cell + vec3i(vec3u(n % 3u, (n / 3u) % 3u, n / 9u)) - 1;
 }
@@ -408,16 +424,21 @@ fn neighbourCell(cell: vec3i, n: u32) -> vec3i {
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let row = gid.x;
   if (row < N) {
-    let cell = vec3i(floor(pos[row].xyz * params.cellFace));
+    let p = pos[row].xyz;
+    let cell = vec3i(floor(p * params.cellFace));
     for (var n = 0u; n < 27u; n++) {
       let c = neighbourCell(cell, n);
       var at = heads[bucketOf(c, 0u)];
       while (at != 0u) {
         let face = at - 1u;
         let item = cells[face];
-        at = u32(item.w);
+        at = u32(item.at.w);
         // Different cells can share a bucket; keep only the cell that was asked for.
-        if (any(item.xyz != c)) { continue; }
+        if (any(item.at.xyz != c)) { continue; }
+        // Out of reach of the triangle's ball (with room for rounding): not a pair.
+        let reach = (item.ball.w + params.queryRadius) * BALL_SLACK;
+        let away = p - item.ball.xyz;
+        if (dot(away, away) >= reach * reach) { continue; }
         if (vertexTriangle(row, faces[face].idx)) {
           append(row, face);
           append(N + face, row);
@@ -428,14 +449,19 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let own = row - NF;
     let edge = edges[own];
     let cell = edgeCell(edge);
+    let middle = 0.5 * (pos[edge.x].xyz + pos[edge.y].xyz);
+    let half = 0.5 * distance(pos[edge.x].xyz, pos[edge.y].xyz) + params.queryRadius;
     for (var n = 13u; n < 27u; n++) {
       let c = neighbourCell(cell, n);
       var at = heads[bucketOf(c, 1u)];
       while (at != 0u) {
         let other = at - 1u - F;
         let item = cells[at - 1u];
-        at = u32(item.w);
-        if (any(item.xyz != c) || (n == 13u && other <= own)) { continue; }
+        at = u32(item.at.w);
+        if (any(item.at.xyz != c) || (n == 13u && other <= own)) { continue; }
+        let reach = (item.ball.w + half) * BALL_SLACK;
+        let away = middle - item.ball.xyz;
+        if (dot(away, away) >= reach * reach) { continue; }
         // Lower edge index first, as the CPU reference does.
         let theirs = edges[other];
         var hit: bool;
@@ -500,6 +526,7 @@ fn main() {
   info[2] = 1u;
   info[3] = wanted;
   info[4] = longest;
+  info[5] += 1u; // detections run, for measuring
 }
 `;
 
@@ -788,17 +815,22 @@ export function refreshArgs(layout: ContactLayout): Uint32Array<ArrayBuffer> {
 export const refreshShader = (layout: ContactLayout) => PARAMS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> cand: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> args: array<u32>;
+@group(0) @binding(3) var<storage, read_write> info: array<u32>;
 
 var<workgroup> reached: atomic<u32>;
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(local_invocation_index) lid: u32) {
+  var mine = 0u;
   for (var i = lid; i < params.vertexCount; i += ${WORKGROUP}u) {
-    if (cand[i].w > 0.5) { atomicStore(&reached, 1u); break; }
+    if (cand[i].w > 0.5) { mine++; }
   }
+  atomicAdd(&reached, mine);
   workgroupBarrier();
   if (lid != 0u) { return; }
-  let on = atomicLoad(&reached);
+  let count = atomicLoad(&reached);
+  let on = min(count, 1u);
+  info[6] += count; // vertices that asked for a detection, for measuring
   let full = array<u32, 5>(${[...refreshArgs(layout)].filter((_, i) => i % 3 === 0).slice(0, 5).map((v) => v + 'u').join(', ')});
   for (var k = 0u; k < 6u; k++) {
     var count = 0u;

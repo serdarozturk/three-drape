@@ -144,6 +144,8 @@ const PAIR_BUFFERS = ['pairs', 'pairOut', 'scratch', 'pairsOld', 'pairSlide', 'p
 const BODY_BUFFERS = ['bodyFrom', 'bodyTo', 'bodyFaces', 'bodyNodes', 'bodyNodes1'];
 /** WebGPU's default limit on workgroups per dispatch, times the workgroup size. */
 const MAX_PAIRS = 65535 * WORKGROUP;
+/** Passes a substep can time while profiling (8 detections, then 10 iterations with one each, come to about 120). */
+const TIMED_PASSES = 256;
 /** The contact grids' cells assume no edge is longer than this multiple of the longest rest edge ... */
 const STRETCH_MARGIN = 1.25;
 /** ... or of the longest edge seen in the last read-back, whichever is larger. */
@@ -224,6 +226,19 @@ export class GpuSolver implements SolverBackend {
   private adjacencyOffsets: number[];
   private readChain: Promise<unknown> = Promise.resolve();
   private disposed = false;
+  /**
+   * For measuring (needs a device with the timestamp-query feature): while `profiling` is set, a
+   * substep is encoded as one compute pass per group of stages, each timed on the GPU, and
+   * `profile` adds up their milliseconds by name over `profile.substeps` substeps. The passes
+   * themselves cost a little, so read the shares, not the total.
+   */
+  profiling = false;
+  profile: Record<string, number> = { substeps: 0 };
+  private timing?: { set: GPUQuerySet; resolved: GPUBuffer; free: GPUBuffer[]; made: GPUBuffer[] };
+  /** Detections run since the solver was made, as of the last readback (see `blockPrefixShader`). */
+  detections = 0;
+  /** Vertices that had reached their budget when a detection within a substep was asked for, summed likewise. */
+  reached = 0;
 
   /**
    * `half` stores the network's activations and dense weights as float16 (see shaders.ts). It
@@ -320,7 +335,7 @@ export class GpuSolver implements SolverBackend {
     const { rows } = layout;
     create('edges', edgeCount ? model.edges : 8);
     create('heads', (layout.tables[0] + layout.tables[1]) * 4);
-    create('cells', (model.faceCount + edgeCount) * 16);
+    create('cells', (model.faceCount + edgeCount) * 32); // cell and link, bounding ball
     create('counts', rows * 4);
     create('blocks', layout.blocks * 8);
     create('rows', (rows + 1) * 4);
@@ -404,7 +419,7 @@ export class GpuSolver implements SolverBackend {
       ['reference', 'proposed', 'adj', 'rows', 'pairOut', 'cand'], perVertex);
     this.truncateIteration = stage('truncateIteration', truncateShader(layout, false),
       ['reference', 'proposed', 'adj', 'rows', 'pairOut', 'cand', 'lastUpdate', 'vstatic'], perVertex);
-    this.refresh = stage('refresh', refreshShader(layout), ['cand', 'refresh'], once);
+    this.refresh = stage('refresh', refreshShader(layout), ['cand', 'refresh', 'cinfo'], once);
     this.refreshPairs = stage('refreshPairs', refreshPairsShader, ['cinfo', 'refresh'], once);
     this.snapshot = stage('snapshot', snapshotShader, ['cand', 'reference'], perVertex);
     this.gridClear = stage('gridClear', gridClearShader, ['heads', 'counts'], once);
@@ -603,7 +618,21 @@ export class GpuSolver implements SolverBackend {
       }
     }
     this.slidesKept = sticking;
-    const pass = encoder.beginComputePass();
+    const timing = this.profiling ? this.timer() : undefined;
+    const timed: string[] = [];
+    const begin = (name: string) => {
+      const k = timed.length;
+      if (!timing || k >= TIMED_PASSES) return encoder.beginComputePass();
+      timed.push(name);
+      return encoder.beginComputePass({ timestampWrites: { querySet: timing.set, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } });
+    };
+    let pass = begin('begin');
+    /** While profiling: what follows is timed under `name`. */
+    const section = (name: string) => {
+      if (!timing) return;
+      pass.end();
+      pass = begin(name);
+    };
     const run = (stage: Stage) => {
       pass.setPipeline(stage.pipeline);
       pass.setBindGroup(0, stage.bindGroup);
@@ -624,10 +653,13 @@ export class GpuSolver implements SolverBackend {
     const [gridBuild, query, blockSum, blockPrefix, compact] = this.detection;
     /** A new snapshot and its pairs, if the truncation before asked for them. */
     const detect = () => {
+      section('detect: grids');
       runIf(this.snapshot, REFRESH_ARGS.vertices);
       runIf(this.gridClear, REFRESH_ARGS.clear);
       runIf(gridBuild, REFRESH_ARGS.rows);
+      section('detect: query');
       runIf(query, REFRESH_ARGS.rows);
+      section('detect: pack');
       runIf(blockSum, REFRESH_ARGS.blocks);
       runIf(blockPrefix, REFRESH_ARGS.once);
       runIf(compact, REFRESH_ARGS.rows);
@@ -642,21 +674,30 @@ export class GpuSolver implements SolverBackend {
       for (let round = 0; round < START_ROUNDS; round++) {
         if (round > 0) run(this.refresh);
         detect();
+        section('start: planes');
         run(this.refreshPairs);
         if (planes) runIf(this.planeIteration, REFRESH_ARGS.pairs);
+        section('start: truncate');
         runIf(this.truncatePrepare, REFRESH_ARGS.vertices);
       }
     } else {
       run(this.truncatePrepare);
     }
     for (let iteration = 0; iteration < params.iterations; iteration++) {
+      section('physics');
       this.physics.forEach(run);
       if (contact && params.selfContactStiffness !== 0) {
+        section('pair forces');
         runPairs(this.pairForce);
         run(this.contactGather);
       }
+      section('network');
       this.network.forEach(run);
-      if (planes) runPairs(this.planeIteration);
+      if (planes) {
+        section('planes');
+        runPairs(this.planeIteration);
+      }
+      section('truncate');
       run(this.truncateIteration);
       // The pairs the next iteration works with; the last iteration's are the ones settled below.
       if (planes && iteration + 1 < params.iterations) {
@@ -664,13 +705,44 @@ export class GpuSolver implements SolverBackend {
         detect();
       }
     }
+    section('finish');
     if (sticking) runPairs(this.pairSettle);
     run(this.finish);
     run(this.smooth);
     pass.end();
+    let times: GPUBuffer | undefined;
+    if (timing && timed.length) {
+      times = timing.free.pop();
+      if (!times) {
+        times = this.device.createBuffer({ size: 16 * TIMED_PASSES, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        timing.made.push(times);
+      }
+      encoder.resolveQuerySet(timing.set, 0, 2 * timed.length, timing.resolved, 0);
+      encoder.copyBufferToBuffer(timing.resolved, 0, times, 0, 16 * timed.length);
+    }
     this.device.queue.submit([encoder.finish()]);
+    if (timing && times) {
+      const buffer = times;
+      void buffer.mapAsync(GPUMapMode.READ).then(() => {
+        const stamps = new BigInt64Array(buffer.getMappedRange(0, 16 * timed.length));
+        timed.forEach((name, k) => {
+          const ms = Number(stamps[2 * k + 1] - stamps[2 * k]) / 1e6;
+          if (ms >= 0 && ms < 1000) this.profile[name] = (this.profile[name] ?? 0) + ms; // a counter that wrapped or was reset is left out
+        });
+        this.profile.substeps++;
+        buffer.unmap();
+        timing.free.push(buffer);
+      }, () => {});
+    }
     this.latest = null;
     this.stepsSinceRead++;
+  }
+
+  private timer() {
+    if (this.timing || !this.device.features.has('timestamp-query')) return this.timing;
+    const set = this.device.createQuerySet({ type: 'timestamp', count: 2 * TIMED_PASSES });
+    const resolved = this.device.createBuffer({ size: 16 * TIMED_PASSES, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    return (this.timing = { set, resolved, free: [], made: [] });
   }
 
   /**
@@ -701,7 +773,7 @@ export class GpuSolver implements SolverBackend {
       const range = buffer.getMappedRange();
       const data = new Float32Array(range, 0, this.vertexCount * 4);
       const info = new Uint32Array(range, bytes, 8);
-      const wanted = info[3], longestRow = info[4];
+      const wanted = info[3], longestRow = info[4], detections = info[5], reached = info[6];
       const out = new Float32Array(this.vertexCount * 3);
       for (let v = 0; v < this.vertexCount; v++) {
         out[3 * v] = data[4 * v];
@@ -713,6 +785,8 @@ export class GpuSolver implements SolverBackend {
       if (epoch !== this.epoch) return out;
       this.wanted = wanted;
       this.longestRow = longestRow;
+      this.detections = detections;
+      this.reached = reached;
       const { edges } = this.model;
       let longest = 0;
       for (let e = 0; e < edges.length; e += 2) {
@@ -767,5 +841,9 @@ export class GpuSolver implements SolverBackend {
     if (this.disposed) return;
     this.disposed = true;
     for (const buffer of [...Object.values(this.buffers), ...this.stagingMade]) buffer.destroy();
+    if (this.timing) {
+      this.timing.set.destroy();
+      for (const buffer of [this.timing.resolved, ...this.timing.made]) buffer.destroy();
+    }
   }
 }
