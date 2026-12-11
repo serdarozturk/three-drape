@@ -703,6 +703,40 @@ and once 30.4 with the skirt bunched into twice the pairs (19 071). The pairs ar
 `/?selftest` finds the CPU's 2 798 and 2 878. A detection is now about 0.42 ms of query, 0.08 of
 grids and 0.11 of packing, three to four times a substep, and it is that count which costs.
 
+#### A query radius per vertex
+
+The count comes from one radius for the whole cloth: the fastest vertex sets it, at its largest
+(1.56 cm on this dress) the budget is 6.6 mm, and the hem moves more than that in a substep. Now
+each vertex has its own radius, by how far it is about to move when the pairs are detected
+(RADII in `src/contact.ts`); a pair is listed when it is closer than the mean of its two sides'
+radii. The CPU solver and the GPU take the same radii, where before the GPU went by the travel of
+its last read-back; `/?selftest` compares them (5 detections and 1 395 pairs on both, 9.3e-4 mm
+apart after moving 32 mm; in half precision the pair counts differ by 1 %, the radii being a
+matter of position now).
+
+What it does not do is bring the count down. Walking dress at `high`, timing passes on,
+milliseconds per substep, one run each; the largest radius as a multiple of the automatic one,
+the margin on the travel, the gain in m/s:
+
+| largest, margin, gain | detections per substep | detection | pair stages | frame |
+| --- | ---: | ---: | ---: | ---: |
+| 1, 1.5, 0.3 (as it is now) | 4.1 | 2.19 | 0.63 | 25.2 |
+| 3, 1.5, 0.3 | 2.2 | 1.78 | 1.52 | 27.1 |
+| 3, 2.5, 0.3 | 1.8 | 1.88 | 3.45 | 33.8 |
+| 3, 1.5, 1.0 | 1.6 | 1.80 | 3.72 | 34.5 |
+| 4, 3, 1.5 | 1.1 | 1.91 | 11.07 | 57.2 |
+
+A radius wide enough for one detection per substep lists every fast triangle against its own
+surroundings, two and three rings away, and the pairs cost more than the detections saved; each
+detection also costs more with them. With the largest radius left where it was, the slow part of
+the cloth has few pairs (the pair stages take half the time) and the vertices at the floor of 6 mm
+ask for a detection more often (4.1 a substep against 3.3).
+
+Frames without the timing passes, the commit before and this in one session: the walk 20.4 and
+20.5 ms before, 19.7 to 20.1 after; the run 23.1 and 23.1 before, 22.1 to 22.4 after. No edge
+through a triangle of the dress in any of the runs. Two sheets on the sphere come to rest as
+before (0.01 mm/s, 13 473 pairs, 0.87x).
+
 ### Triangle centres against a mesh collider
 
 Only cloth vertices collided with a mesh collider, so a knee showed through triangles stretched
@@ -777,6 +811,43 @@ vertices inside fast limbs that are not there.
 - With triangle contact the twist still stretches the skirt more than vertices alone do (17 to
   21 cm against 12).
 - Detecting again is expensive on a moving garment; its cost is being worked on.
+- With cloth-cloth contact the spin dance takes the dress apart: the figure crouches, the skirt is
+  held between the thighs and the trunk, and in about half the passes it comes out of that
+  stretched to 40 cm and more and stays in knots. See "The crouch in the spin dance" below.
 
 The reference's commits after 8 December (a launch size on the CPU, a Warp graph kept alive, the
 README) change nothing that is used here.
+
+
+### The crouch in the spin dance
+
+`?contact=1`, the spin dance, `medium`. Around frame 230 of the clip the figure crouches and the
+skirt is a wad between the thighs and the trunk (12 000 pairs on 940 vertices). What was found,
+each from a handful of runs:
+
+- It is not new: the version of the last release does it in two runs of four.
+- It needs the truncation. With `selfContactTruncation` off the longest edge stays at 18 to
+  29 cm in four runs of four, as it does without cloth-cloth contact (17 cm).
+- It needs the triangle contact with the body, mostly: with `triangleContact` off three runs of
+  four were clean.
+- It is not the arms. With the arms held out sideways for the whole dance the dress still came
+  apart in three runs of three.
+- A capacity of pairs and rows grown ahead, and a larger margin on the longest edge the grids
+  assume, change nothing.
+
+One cause is fixed (LIFTED in `src/body.ts`): a vertex that cloth-cloth contact kept inside the
+collider for a few substeps came out several centimetres at once, and that distance was taken as
+speed. Stepped one frame at a time through frames 190 to 300, the dress stayed under 22 cm in six
+runs of six with the fix and went over 80 cm in three of three without. Running as the page
+runs, it still tangles, more slowly: 40 to 110 cm within two passes of the dance in five runs of
+five. Without cloth-cloth contact the fix leaves the longest edges where they were (walk 13 cm,
+run 14, twist 18, spin 17; one run each, not compared in one session).
+
+Tried and taken out: letting a vertex that is between two surfaces of the collider, or inside it,
+move free of the planes and the budget. The cloth then goes through itself there (6 000 to
+19 000 edges through triangles) and the truncation holds it in that state: 140 to 190 cm in three
+runs of three.
+
+What is left is the wad itself: held by its own planes it cannot keep up with the body, the body
+goes into it, and the cloth comes out on the wrong side of a limb with no edge through a
+triangle anywhere.

@@ -254,11 +254,11 @@ export function edgeLengths(model: ClothModel): { mean: number; longest: number 
 }
 
 /**
- * The budget of slow cloth: this many times what its fastest vertex moved in a substep lately, plus
- * a gain in speed of this many m/s (gravity adds 0.16 m/s in a 60 Hz frame).
+ * A vertex's budget when its pairs are detected: this many times what it is about to move, plus a
+ * gain in speed of this many m/s (gravity adds 0.16 m/s in a 60 Hz frame).
  */
-const TRAVEL_MARGIN = 1.5;
-const TRAVEL_GAIN = 0.3;
+export const TRAVEL_MARGIN = 1.5;
+export const TRAVEL_GAIN = 0.3;
 /**
  * How often the pairs may be detected again while the cloth moves to where a substep starts its
  * iterations (the reference's 8 projections), see REFRESH below.
@@ -267,10 +267,10 @@ export const START_ROUNDS = 8;
 
 /**
  * Query radius, contact filter and movement budget for a mesh. `queryRadius` 0 means automatic:
- * 2 cm as in the reference, but on a finer mesh 0.6 of the mean edge, because beyond that every
- * vertex pairs with its own surroundings; at least 3 contact radii.
+ * at most 2 cm as in the reference, but on a finer mesh 0.6 of the mean edge, because beyond that
+ * every vertex pairs with its own surroundings; at least 3 contact radii (`floor`).
  *
- * REFRESH. No vertex may move further than the budget (gamma * radius / 2) from where it was when
+ * REFRESH. No vertex may move further than its budget (gamma * radius / 2) from where it was when
  * the pairs were detected: within that distance no two parts of the cloth can meet that are not
  * listed. The budget is not a speed limit. When a vertex reaches it, the pairs are detected again
  * where the cloth is now and the vertex goes on (as the reference does): up to START_ROUNDS times
@@ -278,10 +278,13 @@ export const START_ROUNDS = 8;
  * hand or a knee, or under a collider that moves fast, can therefore get out of its way however
  * fast that is; held to one budget per substep it could not, and the collider went through it.
  *
- * Cloth that moves slowly needs no 2 cm of room, and every pair within the radius costs time in
- * every iteration. Given `travel`, the largest distance a vertex moved in one of the last
- * substeps, the automatic radius shrinks to what that speed needs (see TRAVEL_MARGIN), down to 3
- * contact radii; what moves faster than that detects again.
+ * RADII. Cloth that moves slowly needs no 2 cm of room, and every pair within the radius costs
+ * time in every iteration. With the automatic radius each vertex has its own, by how far it is
+ * about to move when the pairs are detected (see `travelRadius` and TRAVEL_MARGIN), between the
+ * floor and the largest; what moves faster than the largest allows detects again. A triangle or
+ * an edge has the largest radius of its vertices, and two of them are a pair when they are closer
+ * than the mean of their radii: what is not listed is then further apart than the two budgets
+ * together, as with one radius for all. A radius given by the caller is everyone's.
  *
  * Rings: neighbouring triangles of a coarse mesh are far apart at rest, so they can be contact
  * pairs (1 = skip only pairs that share a vertex) and a fold cannot pass through its own
@@ -298,19 +301,19 @@ export function stepScaleCap(selfContact: boolean, budget: number, meanEdge: num
   return Math.log(selfContact ? budget : contactSettings(meanEdge, queryRadius, contactRadius).budget);
 }
 
-export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number, travel?: number, dt = 1 / 300) {
-  let radius = queryRadius;
+export function contactSettings(meanEdge: number, queryRadius: number, contactRadius: number) {
+  let radius = queryRadius, floor = queryRadius;
   if (!(radius > 0)) {
-    const full = Math.max(Math.min(0.02, 0.6 * meanEdge), 3 * contactRadius);
-    radius = full;
-    // Slow cloth needs less: a budget of what it lately moved per substep, with room to speed up.
-    if (travel !== undefined) {
-      const needed = (TRAVEL_MARGIN * travel + TRAVEL_GAIN * dt) / (DAT_GAMMA * 0.5);
-      radius = Math.min(full, Math.max(needed, 3 * contactRadius));
-    }
+    floor = 3 * contactRadius;
+    radius = Math.max(Math.min(0.02, 0.6 * meanEdge), floor);
   }
   const rings = meanEdge > 6 * contactRadius ? 1 : 2;
-  return { radius, rings, budget: DAT_GAMMA * radius * 0.5 };
+  return { radius, floor, rings, budget: DAT_GAMMA * radius * 0.5 };
+}
+
+/** The query radius of a vertex that is about to move `travel` in a substep of `dt` (see RADII above). */
+export function travelRadius(travel: number, dt: number, floor: number, largest: number) {
+  return Math.min(largest, Math.max(floor, (TRAVEL_MARGIN * travel + TRAVEL_GAIN * dt) / (DAT_GAMMA * 0.5)));
 }
 
 /**
@@ -453,7 +456,9 @@ export class ContactTracker {
   slides = new Float64Array(3 * 1024);
   /** Positions the current pair list was detected at. */
   reference: Float64Array;
+  /** The largest query radius of the last detection, and each vertex's own (see RADII). */
   queryRadius = 0;
+  radii: Float64Array;
   /** Bumped on every detection. */
   version = 0;
   /** Milliseconds the last detection took. */
@@ -472,17 +477,13 @@ export class ContactTracker {
     const n = model.vertexCount;
     this.offsets = new Uint32Array(n + 1);
     this.reference = new Float64Array(3 * n);
+    this.radii = new Float64Array(n);
     this.faceSpheres = new Float64Array(4 * model.faceCount);
     this.edgeSpheres = new Float64Array(2 * model.edges.length); // 4 per edge
   }
 
   /** Set by `truncate`: a vertex reached its budget. */
   refresh = false;
-
-  /** How far a vertex may move from its snapshot position before the next detection. */
-  get budget() {
-    return DAT_GAMMA * this.queryRadius * 0.5;
-  }
 
   /** Forget the snapshot (after a reset or while self-contact is switched off). */
   reset() {
@@ -510,9 +511,13 @@ export class ContactTracker {
 
   /**
    * Find all vertex-triangle and edge-edge pairs closer than `radius`, skipping topological
-   * neighbours. With `keep`, a pair that was listed before keeps the slide it carries.
+   * neighbours. With `keep`, a pair that was listed before keeps the slide it carries. With
+   * `ownRadii`, each vertex has its radius in `radii` (none above `radius`), and a pair is listed
+   * when it is closer than the mean of its two sides' radii, a side's being its largest.
    */
-  detect(x: Positions, radius: number, keep = false) {
+  detect(x: Positions, radius: number, keep = false, ownRadii = false) {
+    if (!ownRadii) this.radii.fill(radius);
+    const { radii } = this;
     const { model, faceSpheres, edgeSpheres } = this;
     const old = keep && this.count ? {
       ids: this.ids.slice(0, 4 * this.count), offsets: this.offsets.slice(), list: this.list.slice(0, 4 * this.count),
@@ -542,7 +547,6 @@ export class ContactTracker {
       largest = Math.max(largest, r);
     }
     this.faceGrid.build(faceSpheres, faceCount, (radius + largest) * 1.001 + 1e-9);
-    const radiusSq = radius * radius;
     let grid = this.faceGrid;
     const facePacked = grid.packed;
     for (let v = 0; v < vertexCount; v++) {
@@ -558,6 +562,7 @@ export class ContactTracker {
           // Different cells can share a bucket; keep only the cell that was asked for.
           if (grid.cells[3 * f] !== xc || grid.cells[3 * f + 1] !== y || grid.cells[3 * f + 2] !== z) continue;
           const a = faces[3 * f], b = faces[3 * f + 1], c = faces[3 * f + 2];
+          const radiusSq = (0.5 * (radii[v] + Math.max(radii[a], radii[b], radii[c]))) ** 2;
           // Distance from the vertex to the triangle's bounding box.
           let gapSq = 0;
           for (let k = 0; k < 3; k++) {
@@ -606,6 +611,7 @@ export class ContactTracker {
           if (n === 13 && second <= first) continue;
           if (cells[3 * second] !== xc || cells[3 * second + 1] !== y || cells[3 * second + 2] !== z) continue;
           const b0 = edges[2 * second], b1 = edges[2 * second + 1];
+          const radiusSq = (0.5 * (Math.max(radii[a0], radii[a1]) + Math.max(radii[b0], radii[b1]))) ** 2;
           // Distance between the two edges' bounding boxes.
           let gapSq = 0;
           for (let k = 0; k < 3; k++) {
@@ -756,9 +762,10 @@ export class ContactTracker {
       const point = at(current, v);
       const direction = scale(sub(at(proposed, v), point), fractions[v]);
       const reference = at(this.reference, v);
-      const step = radiusBudget(point, direction, reference, this.budget);
+      const budget = DAT_GAMMA * this.radii[v] * 0.5;
+      const step = radiusBudget(point, direction, reference, budget);
       for (let k = 0; k < 3; k++) out[3 * v + k] = point[k] + direction[k] * step;
-      if (step < 1 || Math.hypot(out[3 * v] - reference[0], out[3 * v + 1] - reference[1], out[3 * v + 2] - reference[2]) >= REFRESH_AT * this.budget) {
+      if (step < 1 || Math.hypot(out[3 * v] - reference[0], out[3 * v + 1] - reference[1], out[3 * v + 2] - reference[2]) >= REFRESH_AT * budget) {
         this.refresh = true;
       }
     }

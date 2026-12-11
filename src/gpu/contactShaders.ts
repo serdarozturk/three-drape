@@ -16,7 +16,7 @@
  * invocation per vertex" reading the rows it belongs to: its own, its triangles' and its edges'.
  */
 import type { ClothModel } from '../model';
-import { DAT_GAMMA, EDGE_EPS, REFRESH_AT } from '../contact';
+import { DAT_GAMMA, EDGE_EPS, REFRESH_AT, TRAVEL_GAIN, TRAVEL_MARGIN } from '../contact';
 import { HEALTHY, PARAMS, WORKGROUP } from './shaders';
 
 /**
@@ -328,7 +328,7 @@ struct Cell { at: vec4i, ball: vec4f }
 /**
  * Per triangle and edge (item = face, or F + edge): link it into its bucket. `heads` holds item + 1
  * of each bucket's first element and must be zero beforehand; `cells[item]` = (cell, next + 1) and
- * the item's bounding ball. The query meets many times more candidates than pairs, and the ball,
+ * the item's bounding ball, widened by half the item's query radius (the largest of its vertices'). The query meets many times more candidates than pairs, and the ball,
  * read along with the link, turns most of them away without a look at their vertices.
  */
 export const gridBuildShader = (layout: ContactLayout) => PARAMS + constants(layout) + FACE + GRID_INPUTS + /* wgsl */ `
@@ -344,19 +344,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var ball: vec4f;
   if (item < F) {
     let t = faces[item].idx;
-    let a = pos[t.x].xyz;
-    let b = pos[t.y].xyz;
-    let c = pos[t.z].xyz;
-    let low = min(a, min(b, c));
-    let high = max(a, max(b, c));
+    let a = pos[t.x];
+    let b = pos[t.y];
+    let c = pos[t.z];
+    let low = min(a.xyz, min(b.xyz, c.xyz));
+    let high = max(a.xyz, max(b.xyz, c.xyz));
     cell = faceCell(t);
     bucket = bucketOf(cell, 0u);
-    ball = vec4f(0.5 * (low + high), 0.5 * distance(low, high));
+    ball = vec4f(0.5 * (low + high), 0.5 * (distance(low, high) + max(a.w, max(b.w, c.w))));
   } else {
     let e = edges[item - F];
+    let a = pos[e.x];
+    let b = pos[e.y];
     cell = edgeCell(e);
     bucket = bucketOf(cell, 1u);
-    ball = vec4f(0.5 * (pos[e.x].xyz + pos[e.y].xyz), 0.5 * distance(pos[e.x].xyz, pos[e.y].xyz));
+    ball = vec4f(0.5 * (a.xyz + b.xyz), 0.5 * (distance(a.xyz, b.xyz) + max(a.w, b.w)));
   }
   cells[item] = Cell(vec4i(cell, i32(atomicExchange(&heads[bucket], item + 1u))), ball);
 }
@@ -393,7 +395,8 @@ fn near(a: u32, b: u32) -> bool {
 fn vertexTriangle(v: u32, t: vec4u) -> bool {
   // A vertex's own triangles are always within reach: turn them away before their corners are read.
   if (v == t.x || v == t.y || v == t.z) { return false; }
-  let radiusSq = params.queryRadius * params.queryRadius;
+  let radius = 0.5 * (pos[v].w + max(pos[t.x].w, max(pos[t.y].w, pos[t.z].w)));
+  let radiusSq = radius * radius;
   let p = pos[v].xyz;
   let a = pos[t.x].xyz;
   let b = pos[t.y].xyz;
@@ -408,7 +411,8 @@ fn vertexTriangle(v: u32, t: vec4u) -> bool {
 fn edgeEdge(first: vec2u, second: vec2u) -> bool {
   // Likewise the edges that share an end with this one.
   if (first.x == second.x || first.x == second.y || first.y == second.x || first.y == second.y) { return false; }
-  let radiusSq = params.queryRadius * params.queryRadius;
+  let radius = 0.5 * (max(pos[first.x].w, pos[first.y].w) + max(pos[second.x].w, pos[second.y].w));
+  let radiusSq = radius * radius;
   let a0 = pos[first.x].xyz;
   let a1 = pos[first.y].xyz;
   let b0 = pos[second.x].xyz;
@@ -433,8 +437,8 @@ const BALL_SLACK = 1.001;
 /** The most cells a row looks at along an axis, less one: what two reaches come to, and a bound when positions are not finite. */
 const MAX_SPAN = ${Math.ceil(4 * CELLS_PER_REACH)};
 
-/** A vertex at p against the triangles of cell c. */
-fn vertexCell(row: u32, p: vec3f, c: vec3i) {
+/** A vertex at p (xyz, and its query radius) against the triangles of cell c. */
+fn vertexCell(row: u32, p: vec4f, c: vec3i) {
   var at = heads[bucketOf(c, 0u)];
   while (at != 0u) {
     let face = at - 1u;
@@ -443,8 +447,8 @@ fn vertexCell(row: u32, p: vec3f, c: vec3i) {
     // Different cells can share a bucket; keep only the cell that was asked for.
     if (any(item.at.xyz != c)) { continue; }
     // Out of reach of the triangle's ball (with room for rounding): not a pair.
-    let reach = (item.ball.w + params.queryRadius) * BALL_SLACK;
-    let away = p - item.ball.xyz;
+    let reach = (item.ball.w + 0.5 * p.w) * BALL_SLACK;
+    let away = p.xyz - item.ball.xyz;
     if (dot(away, away) >= reach * reach) { continue; }
     if (vertexTriangle(row, faces[face].idx)) {
       append(row, face);
@@ -479,9 +483,11 @@ fn edgeCellPairs(own: u32, edge: vec2u, middle: vec3f, half: f32, c: vec3i, home
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let row = gid.x;
   if (row < N) {
-    let p = pos[row].xyz;
-    let low = vec3i(floor((p - params.reach) * params.cell));
-    let span = clamp(vec3i(floor((p + params.reach) * params.cell)) - low, vec3i(0), vec3i(MAX_SPAN));
+    let p = pos[row];
+    // params.reach is for the largest radius on both sides; this side has its own.
+    let reach = params.reach - 0.5 * (params.queryRadius - p.w);
+    let low = vec3i(floor((p.xyz - reach) * params.cell));
+    let span = clamp(vec3i(floor((p.xyz + reach) * params.cell)) - low, vec3i(0), vec3i(MAX_SPAN));
     for (var z = 0; z <= span.z; z++) {
       for (var y = 0; y <= span.y; y++) {
         for (var x = 0; x <= span.x; x++) { vertexCell(row, p, low + vec3i(x, y, z)); }
@@ -494,10 +500,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let edge = edges[own];
     let a = pos[edge.x].xyz;
     let b = pos[edge.y].xyz;
+    let radius = max(pos[edge.x].w, pos[edge.y].w);
     let middle = 0.5 * (a + b);
-    let half = 0.5 * distance(a, b) + params.queryRadius;
+    let half = 0.5 * (distance(a, b) + radius);
     // No edge is taken to be longer than the longest the cells allow for.
-    let extent = min(0.5 * abs(b - a), vec3f(params.reach)) + params.reach;
+    let extent = min(0.5 * abs(b - a), vec3f(params.reach)) + params.reach - 0.5 * (params.queryRadius - radius);
     let low = vec3i(floor((middle - extent) * params.cell));
     let span = clamp(vec3i(floor((middle + extent) * params.cell)) - low, vec3i(0), vec3i(MAX_SPAN));
     let cell = clamp(edgeCell(edge) - low, vec3i(0), span);
@@ -891,16 +898,24 @@ fn main() {
 }
 `;
 
-/** The snapshot: where the cloth is when its pairs are detected. */
-export const snapshotShader = PARAMS + /* wgsl */ `
+/**
+ * The snapshot: where the cloth is when its pairs are detected, and each vertex's query radius
+ * (see RADII in src/contact.ts). On the way to the start of the iterations a vertex has the rest
+ * of that way ahead of it; within the iterations, what it set out to move in the last one.
+ */
+export const snapshotShader = (iteration: boolean) => PARAMS + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> cand: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> reference: array<vec4f>;
+@group(0) @binding(2) var<storage, read> proposed: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> reference: array<vec4f>;
+${iteration ? '@group(0) @binding(4) var<storage, read> lastUpdate: array<vec4f>;' : ''}
 
 @compute @workgroup_size(${WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.vertexCount) { return; }
-  reference[i] = vec4f(cand[i].xyz, 0.0);
+  let ahead = proposed[i].xyz - cand[i].xyz${iteration ? ' + lastUpdate[i].xyz' : ''};
+  let needed = (${TRAVEL_MARGIN} * length(ahead) + ${TRAVEL_GAIN} * params.dt) / ${0.5 * DAT_GAMMA};
+  reference[i] = vec4f(cand[i].xyz, min(params.queryRadius, max(params.radiusFloor, needed)));
 }
 `;
 
@@ -943,7 +958,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let direction = (proposed[i].xyz - point) * fraction;
   let offset = point - reference[i].xyz;
-  let radius = params.datBudget;
+  // Without cloth-cloth contact, or without truncation, a budget nothing can reach.
+  var radius = 1e15;
+  if (params.contact > 0u && params.truncation > 0.5) { radius = ${0.5 * DAT_GAMMA} * reference[i].w; }
   let a = dot(direction, direction);
   var budget = 1.0;
   if (length(offset + direction) > radius && a > 0.0) {

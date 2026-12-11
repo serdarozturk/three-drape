@@ -6,7 +6,7 @@
  */
 import type { ClothModel } from './model';
 import type { OptimizerWeights } from './weights';
-import { ContactTracker, START_ROUNDS, contactSettings, edgeLengths, stepScaleCap } from './contact';
+import { ContactTracker, START_ROUNDS, contactSettings, edgeLengths, stepScaleCap, travelRadius } from './contact';
 import { BODY_RESTING, BODY_START_GAP, bodyReach, queryBody, type BodyFrame } from './body';
 import { ColliderKind, DIVERGENCE_GUARD, MIN_LOG_SCALE, type ColliderData, type Material, type SolverBackend, type SolverParams } from './types';
 
@@ -517,29 +517,40 @@ export class CpuSolver implements SolverBackend {
     let contacts: ContactTracker | undefined;
     let budget = 0, radius = 0;
     const sticking = !!params.frictionStick && params.selfContactStiffness !== 0;
+    let floor = 0;
     if (params.selfContact) {
       contacts = this.contacts;
-      let fastest = 0;
-      for (let i = 0; i < n * 3; i += 3) fastest = Math.max(fastest, Math.hypot(this.velocity[i], this.velocity[i + 1], this.velocity[i + 2]));
-      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius,
-        fastest * params.dt, params.dt);
+      const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius);
       contacts.rings = settings.rings;
       budget = settings.budget;
       radius = settings.radius;
-      contacts.detect(this.positions, radius, sticking);
+      floor = settings.floor;
     } else {
       this.contacts.reset();
     }
+    /** Detect the pairs at `at`, each vertex with the radius its way from `from` to `target` asks for (see RADII in contact.ts). */
+    const detect = (at: Float64Array, target: Float64Array, from: Float64Array) => {
+      const { radii } = contacts!;
+      for (let v = 0; v < n; v++) {
+        const travel = Math.hypot(target[3 * v] - from[3 * v], target[3 * v + 1] - from[3 * v + 1], target[3 * v + 2] - from[3 * v + 2]);
+        radii[v] = travelRadius(travel, params.dt, floor, radius);
+      }
+      contacts!.detect(at, radius, sticking, true);
+    };
     const dat = contacts && params.selfContactTruncation ? contacts : undefined;
     const body = frame && params.contactStiffness !== 0 ? bodyContacts(frame, this.positions, params.contactRadius, params.triangleContact ? model.faces : undefined, this.lastBody) : undefined;
     this.lastBody = body;
     // Targets inside a mesh collider are moved out of it (see BODY_START_GAP).
+    // The contact planes that did so, for LIFTED below: the vertex's own, and that of its deepest triangle.
+    const liftedOwn = new Uint8Array(n), liftedFace = new Int32Array(n).fill(-1);
     if (body) {
       for (let v = 0; v < n; v++) {
         if (!body.hit[v] || model.pinned[v]) continue;
         const p = body.planes.subarray(9 * v, 9 * v + 6);
         const gap = (inertial[3 * v] - p[0]) * p[3] + (inertial[3 * v + 1] - p[1]) * p[4] + (inertial[3 * v + 2] - p[2]) * p[5];
-        const lift = Math.max(BODY_START_GAP * params.contactRadius - gap, 0);
+        const lift = BODY_START_GAP * params.contactRadius - gap;
+        if (!(lift > 0)) continue;
+        liftedOwn[v] = 1;
         for (let c = 0; c < 3; c++) inertial[3 * v + c] += lift * p[3 + c];
       }
       // And so are triangles whose centre would start inside it: each corner moves by what the
@@ -576,6 +587,7 @@ export class CpuSolver implements SolverBackend {
           const lift = BODY_START_GAP * params.contactRadius - gap;
           if (lift > most) {
             most = lift;
+            liftedFace[v] = f;
             for (let c = 0; c < 3; c++) lifts[3 * v + c] = lift * p[3 + c];
           }
         }
@@ -595,12 +607,13 @@ export class CpuSolver implements SolverBackend {
       }
     }
     let candidate: Float64Array = start;
+    if (contacts) detect(this.positions, start, this.positions);
     if (dat) {
       candidate = this.positions;
       for (let round = 0; round < START_ROUNDS; round++) {
         candidate = dat.truncate(start, candidate);
         if (!dat.refresh) break;
-        dat.detect(candidate, radius, sticking);
+        detect(candidate, start, candidate);
       }
     }
     const gradient = new Float64Array(n * 3);
@@ -632,7 +645,7 @@ export class CpuSolver implements SolverBackend {
       }
       const next = dat ? dat.truncate(proposed, candidate) : proposed;
       // The pairs the next iteration works with; the last iteration's are the ones settled below.
-      if (dat?.refresh && iteration + 1 < params.iterations) dat.detect(next, radius, sticking);
+      if (dat?.refresh && iteration + 1 < params.iterations) detect(next, proposed, candidate);
       const applied = new Float64Array(n * 3);
       for (let i = 0; i < n * 3; i++) applied[i] = next[i] - candidate[i];
       candidate.set(next);
@@ -678,9 +691,21 @@ export class CpuSolver implements SolverBackend {
       }
     }
     const rawVelocity = new Float64Array(n * 3);
-    for (let i = 0; i < n * 3; i++) {
-      rawVelocity[i] = (candidate[i] - this.positions[i]) / params.dt;
-      this.positions[i] = candidate[i];
+    const travelled = [0, 0, 0];
+    /** LIFTED (see src/body.ts): no faster out of the collider along this plane's normal than the collider moves. */
+    const leaveWith = (plane: Float64Array) => {
+      let ahead = 0;
+      for (let c = 0; c < 3; c++) ahead += (travelled[c] - plane[6 + c]) * plane[3 + c];
+      if (ahead > 0) for (let c = 0; c < 3; c++) travelled[c] -= ahead * plane[3 + c];
+    };
+    for (let v = 0; v < n; v++) {
+      for (let c = 0; c < 3; c++) travelled[c] = candidate[3 * v + c] - this.positions[3 * v + c];
+      if (body && liftedOwn[v]) leaveWith(body.planes.subarray(9 * v, 9 * v + 9));
+      if (body && liftedFace[v] >= 0) leaveWith(body.facePlanes.subarray(9 * liftedFace[v], 9 * liftedFace[v] + 9));
+      for (let c = 0; c < 3; c++) {
+        rawVelocity[3 * v + c] = travelled[c] / params.dt;
+        this.positions[3 * v + c] = candidate[3 * v + c];
+      }
     }
     {
       const pull = Math.hypot(...params.gravity);

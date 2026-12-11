@@ -187,7 +187,7 @@ export class GpuSolver implements SolverBackend {
   /** Detecting again within a substep, see `refreshShader`. */
   private refresh!: Stage;
   private refreshPairs!: Stage;
-  private snapshot!: Stage;
+  private snapshot!: Stage[];
   private gridClear!: Stage;
   private refreshOn!: Uint32Array<ArrayBuffer>;
   private truncateIteration!: Stage;
@@ -210,10 +210,6 @@ export class GpuSolver implements SolverBackend {
   private meanEdge: number;
   private longestRest: number;
   private longestSeen = 0;
-  /** The largest distance a vertex moved per substep between the last two readbacks; unknown at first. */
-  private travel: number | undefined;
-  private lastRead: Float32Array | null = null;
-  private stepsSinceRead = 0;
   /** The readback of the state as it is now, if one was asked for: finished or still under way. */
   private latest: Promise<Float32Array> | null = null;
   /** Staging buffers not in use. A readback takes one, so several can be under way at once. */
@@ -421,7 +417,10 @@ export class GpuSolver implements SolverBackend {
       ['reference', 'proposed', 'adj', 'rows', 'pairOut', 'cand', 'lastUpdate', 'vstatic'], perVertex);
     this.refresh = stage('refresh', refreshShader(layout), ['cand', 'refresh', 'cinfo'], once);
     this.refreshPairs = stage('refreshPairs', refreshPairsShader, ['cinfo', 'refresh'], once);
-    this.snapshot = stage('snapshot', snapshotShader, ['cand', 'reference'], perVertex);
+    this.snapshot = [
+      stage('snapshotStart', snapshotShader(false), ['cand', 'proposed', 'reference'], perVertex),
+      stage('snapshotIteration', snapshotShader(true), ['cand', 'proposed', 'reference', 'lastUpdate'], perVertex),
+    ];
     this.gridClear = stage('gridClear', gridClearShader, ['heads', 'counts'], once);
     this.refreshOn = refreshArgs(layout);
     this.growPairs(Math.max(8 * rows, 16384), 64);
@@ -557,8 +556,7 @@ export class GpuSolver implements SolverBackend {
     if (colliders.length > MAX_COLLIDERS) throw new Error(`three-drape: at most ${MAX_COLLIDERS} colliders are supported`);
     const f = new Float32Array(this.paramsData), u = new Uint32Array(this.paramsData);
     const { model } = this;
-    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius,
-      this.travel, params.dt);
+    const settings = contactSettings(this.meanEdge, params.selfContactQueryRadius, params.selfContactRadius);
     const longest = Math.max(STRETCH_MARGIN * this.longestRest, OBSERVED_MARGIN * this.longestSeen);
     this.queryRadius = settings.radius;
     this.contactOn = params.selfContact;
@@ -569,10 +567,7 @@ export class GpuSolver implements SolverBackend {
       params.dt, params.damping ? Math.exp(-params.damping * params.dt) : 1, material.density, mu,
       bulk, (bulk * (1e-10 - 1) - mu) / 2e-10, material.bendStiffness, material.friction,
       params.contactRadius, params.contactStiffness, params.frictionEps * params.dt, model.freeCount,
-      // Without self-contact the truncate stages still run, with a budget nothing can reach.
-      params.selfContactRadius, params.selfContactStiffness,
-      params.selfContact && params.selfContactTruncation ? settings.budget : 1e15,
-      params.selfContactTruncation ? 1 : 0,
+      params.selfContactRadius, params.selfContactStiffness, settings.floor, params.selfContactTruncation ? 1 : 0,
       // The cells of the contact grids, and how far a row looks for the centres of its pairs
       // (see queryShader), with room for rounding.
       settings.radius, CELLS_PER_REACH / ((settings.radius + 0.5 * longest) * 1.001), (settings.radius + 0.5 * longest) * 1.001,
@@ -652,9 +647,9 @@ export class GpuSolver implements SolverBackend {
     };
     const [gridBuild, query, blockSum, blockPrefix, compact] = this.detection;
     /** A new snapshot and its pairs, if the truncation before asked for them. */
-    const detect = () => {
+    const detect = (iteration: boolean) => {
       section('detect: grids');
-      runIf(this.snapshot, REFRESH_ARGS.vertices);
+      runIf(this.snapshot[iteration ? 1 : 0], REFRESH_ARGS.vertices);
       runIf(this.gridClear, REFRESH_ARGS.clear);
       runIf(gridBuild, REFRESH_ARGS.rows);
       section('detect: query');
@@ -673,7 +668,7 @@ export class GpuSolver implements SolverBackend {
       // Toward where the iterations start, detecting again whenever a vertex reaches its budget.
       for (let round = 0; round < START_ROUNDS; round++) {
         if (round > 0) run(this.refresh);
-        detect();
+        detect(false);
         section('start: planes');
         run(this.refreshPairs);
         if (planes) runIf(this.planeIteration, REFRESH_ARGS.pairs);
@@ -702,7 +697,7 @@ export class GpuSolver implements SolverBackend {
       // The pairs the next iteration works with; the last iteration's are the ones settled below.
       if (planes && iteration + 1 < params.iterations) {
         run(this.refresh);
-        detect();
+        detect(true);
       }
     }
     section('finish');
@@ -735,7 +730,6 @@ export class GpuSolver implements SolverBackend {
       }, () => {});
     }
     this.latest = null;
-    this.stepsSinceRead++;
   }
 
   private timer() {
@@ -765,8 +759,7 @@ export class GpuSolver implements SolverBackend {
     encoder.copyBufferToBuffer(pos, 0, buffer, 0, bytes);
     encoder.copyBufferToBuffer(cinfo, 0, buffer, bytes, 32);
     this.device.queue.submit([encoder.finish()]);
-    const steps = this.stepsSinceRead, epoch = this.epoch;
-    this.stepsSinceRead = 0;
+    const epoch = this.epoch;
     const mapped = buffer.mapAsync(GPUMapMode.READ);
     const read = this.readChain.then(async () => {
       await mapped;
@@ -794,15 +787,6 @@ export class GpuSolver implements SolverBackend {
         longest = Math.max(longest, (out[a] - out[b]) ** 2 + (out[a + 1] - out[b + 1]) ** 2 + (out[a + 2] - out[b + 2]) ** 2);
       }
       this.longestSeen = Math.sqrt(longest);
-      if (this.lastRead && steps > 0) {
-        let moved = 0;
-        const last = this.lastRead;
-        for (let i = 0; i < out.length; i += 3) {
-          moved = Math.max(moved, (out[i] - last[i]) ** 2 + (out[i + 1] - last[i + 1]) ** 2 + (out[i + 2] - last[i + 2]) ** 2);
-        }
-        this.travel = Math.sqrt(moved) / steps;
-      }
-      this.lastRead = out;
       return out;
     });
     this.readChain = read.catch(() => undefined);
@@ -830,9 +814,6 @@ export class GpuSolver implements SolverBackend {
     this.slidesKept = false;
     this.wanted = this.longestRow = 0;
     this.longestSeen = 0;
-    this.travel = undefined;
-    this.lastRead = null;
-    this.stepsSinceRead = 0;
     this.latest = null;
     this.epoch++;
   }

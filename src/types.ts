@@ -62,9 +62,9 @@ export interface SolverParams {
   selfContactRadius: number;
   selfContactStiffness: number;
   /**
-   * Pairs closer than this are tracked as possible contacts, in metres. 0 picks it automatically:
-   * 2 cm, or 0.6 of the mean edge length on a finer mesh. A vertex can move at most 0.425 of this
-   * radius per substep, so it also caps the cloth's speed (2.5 m/s at 2 cm and 300 substeps/s).
+   * Pairs closer than this are tracked as possible contacts, in metres. A vertex can move 0.425
+   * of it before the pairs are detected again. 0 picks it automatically, per vertex and by how far
+   * the vertex is about to move: at most 2 cm, or 0.6 of the mean edge length on a finer mesh.
    */
   selfContactQueryRadius: number;
   /**

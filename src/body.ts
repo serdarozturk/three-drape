@@ -406,6 +406,16 @@ export function queryBody(frame: BodyFrame, p: number[], reach: number, out: Flo
  */
 export const BODY_START_GAP = 0.95;
 
+/*
+ * LIFTED. The way out of a collider is a correction of where a vertex is, not speed it has
+ * gained: a vertex whose target was lifted leaves the substep no faster along that contact normal
+ * than the collider moves along it, as after a collision without rebound. Where the collider
+ * pushes the cloth ahead of itself that changes nothing. Where the cloth could not follow for a
+ * few substeps (cloth-cloth contact holding it between a thigh and the trunk of a crouching
+ * figure) it comes out several centimetres at once, which taken as speed is metres per second:
+ * the skirt was thrown over the figure's head, stretched to a metre and stayed in knots.
+ */
+
 /**
  * A point in front of a collider surface and within this many contact radii of it (beyond the
  * margin) rests on that surface, and that is its contact even if another surface is nearer. It

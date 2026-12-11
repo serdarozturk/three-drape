@@ -26,7 +26,7 @@ struct Params {
   dt: f32, damping: f32, density: f32, mu: f32,
   bulk: f32, slope: f32, bendStiffness: f32, friction: f32,
   contactRadius: f32, contactStiffness: f32, frictionEpsilon: f32, freeCount: f32,
-  clothRadius: f32, clothStiffness: f32, datBudget: f32, truncation: f32,
+  clothRadius: f32, clothStiffness: f32, radiusFloor: f32, truncation: f32, // radiusFloor, queryRadius: the least and the largest query radius of a vertex
   queryRadius: f32, cell: f32, reach: f32, rings: f32, // cell: 1 / cell size of the contact grids; reach: see queryShader
   // Mesh colliders: the substep covers [bodyStart, bodyEnd] of the way between the two uploaded poses.
   bodyStart: f32, bodyEnd: f32, bodyReach: f32, bodyOn: f32,
@@ -75,7 +75,8 @@ export const prepareShader = PARAMS + ELEMENTS + /* wgsl */ `
 @group(0) @binding(6) var<storage, read_write> inertial: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> proposed: array<vec4f>;
 // Per vertex, then per face (its centre): point + hit flag, normal, motion, carried slide (vertices only).
-@group(0) @binding(8) var<storage, read> body: array<vec4f>;
+// Written here: with the slide, which of these planes lifted the vertex's target (for the finish stage).
+@group(0) @binding(8) var<storage, read_write> body: array<vec4f>;
 
 /** A vertex's inertial target without the wind, out of the mesh collider. */
 fn plainGoal(v: u32) -> vec3f {
@@ -118,17 +119,23 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     goal += params.dt * params.dt * force / (mass + params.dt * carried);
   }
   if (pin.w > 0.5) { goal = pin.xyz; }
+  var lifted = 0.0; // 1 if the vertex's own contact lifted it, plus twice (1 + the triangle that did)
   // Targets inside a mesh collider are moved out of it (see BODY_START_GAP in src/body.ts).
   if (params.bodyOn > 0.5 && params.contactStiffness != 0.0 && pin.w < 0.5) {
     let hit = body[4u * i];
     if (hit.w > 0.5) {
       let normal = body[4u * i + 1u].xyz;
-      goal += max(${BODY_START_GAP} * params.contactRadius - dot(goal - hit.xyz, normal), 0.0) * normal;
+      let lack = ${BODY_START_GAP} * params.contactRadius - dot(goal - hit.xyz, normal);
+      if (lack > 0.0) {
+        goal += lack * normal;
+        lifted = 1.0;
+      }
     }
     // And so are triangles whose centre would start inside it: this corner moves by what the
     // deepest of its triangles lacks. The other two corners are taken without the wind.
     var most = 0.0;
     var lift = vec3f(0.0);
+    var deepest = 0u;
     let begin = adj[params.vfOffsets + i];
     let end = adj[params.vfOffsets + i + 1u];
     for (var e = begin; e < end; e++) {
@@ -145,10 +152,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       if (lack > most) {
         most = lack;
         lift = lack * normal;
+        deepest = f + 1u;
       }
     }
     goal += lift;
+    lifted += 2.0 * f32(deepest);
   }
+  body[4u * i + 3u].w = lifted;
   inertial[i] = vec4f(goal, 0.0);
   // The adaptive start: as far along gravity as the vertex gained speed that way in the last substep.
   var first = goal;
@@ -707,6 +717,20 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var x = cand[i].xyz;
   if (!healthy(glob[0].x, glob[2].x) || !finite(x)) { x = best[i].xyz; }
   if (!finite(x)) { x = pos[i].xyz; }
+  // What a mesh collider lifted out of itself leaves no faster than the collider moves (LIFTED in src/body.ts).
+  var travelled = x - pos[i].xyz;
+  if (params.bodyOn > 0.5) {
+    let lifted = u32(body[4u * i + 3u].w);
+    if ((lifted & 1u) == 1u) {
+      let normal = body[4u * i + 1u].xyz;
+      travelled -= max(dot(travelled - body[4u * i + 2u].xyz, normal), 0.0) * normal;
+    }
+    if (lifted > 1u) {
+      let row = 4u * (params.vertexCount + (lifted >> 1u) - 1u);
+      let normal = body[row + 1u].xyz;
+      travelled -= max(dot(travelled - body[row + 2u].xyz, normal), 0.0) * normal;
+    }
+  }
   // Sticking friction: what a vertex on a collider slid, on top of what it carried, is carried on,
   // up to the length at which friction is at its full strength. Off a collider, nothing.
   var slide = vec3f(0.0);
@@ -740,7 +764,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   body[4u * i + 3u] = vec4f(slide, 0.0);
-  vel[i] = vec4f((x - pos[i].xyz) / params.dt, 0.0);
+  vel[i] = vec4f(travelled / params.dt, 0.0);
   pos[i] = vec4f(x, 0.0);
 }
 `;
