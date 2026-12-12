@@ -851,3 +851,86 @@ runs of three.
 What is left is the wad itself: held by its own planes it cannot keep up with the body, the body
 goes into it, and the cloth comes out on the wrong side of a limb with no edge through a
 triangle anywhere.
+
+
+## Another figure in the character demo (2026-12-12)
+
+The Character choice (`?character=girl`) loads a second figure, rigged by Mixamo
+(`public/models/girl.fbx`), and starts the demo over with it in the page. The file is not in the
+repository: the model used ("Free Pack - Female Base Mesh" by PolyOne-Studio, from CGTrader) is
+under CGTrader's Royalty Free License, which does not allow passing it on as a file. The choice
+is shown only where a file is there. It has no motion of
+its own: the Xbot's clips and the dances are carried over bone by bone, as the dances already
+were to the Xbot. The figure is scaled so that its shoulders are at the Xbot's height, since the
+clothes are cut at heights measured there. What follows is what a body the motions were not made
+for brought up; none of it is set per figure, all is measured from the mesh and the skeleton.
+
+### Parts of the body that pass through one another
+
+The motions put a hand into a thigh, a forearm into the trunk. Measured as the distance of the
+hand's and forearm's points to the surface of the legs and the trunk, the walk into the twist
+reaches -6.7 to -10 cm on the Xbot and -8.6 cm on the new figure. Both are colliders, so the
+cloth between them has no place to be: the hand comes out under the skirt and carries it up (the
+hem at 127 cm in one run of three, over the head in another).
+
+So the pose is corrected before each step (`clearHands` in `demo/character.ts`):
+
+- Each part of the legs and the trunk is profiled once: the largest distance of its skin from
+  the bone's line, by position along it and direction around it.
+- The hand's and the forearm's points are checked against all of them, both legs and both shins,
+  and the arm is turned outward at the shoulder by what is lacking.
+- Which way is out comes from all points that are too near, the nearer the more, and the
+  thickness is blended between the measured directions. From the nearest point alone, and with
+  the arm opened at once, the hand jumped whenever that point passed from one part to another.
+- The turn follows what is wanted at 0.8 of the way a step when it grows, 0.15 back.
+
+Largest change of a hand's displacement from one frame to the next, mm (one run each):
+
+| | idle | walk | run | twist |
+| --- | ---: | ---: | ---: | ---: |
+| Xbot, the clip alone | 1.6 | 18.6 | 46.9 | 21.2 |
+| Xbot, arms opened | 1.6 | 30.9 | 59.7 | 22.8 |
+| new figure, the clip alone | 1.5 | 16.8 | 44.4 | 19.5 |
+| new figure, nearest point, opened at once | 29 to 40 | 41 to 46 | 43 to 45 | 46 to 63 |
+| new figure, arms opened as above | 1.6 | 29.6 | 44.5 | 29.1 |
+
+It cannot be made slower than that: following at 0.4 of the way (walk 22 mm) the hand was in the
+skirt before the arm had opened and the hem went to 156 cm in two runs of two; at 0.8 it stayed
+at 66 cm in two of two.
+
+The feet are the same matter against the floor. The same turns of the joints on other legs put
+a foot under it: 7.8 cm in the twist and 2.6 in the walk on the new figure (3.8 and 2.4 on the
+Xbot). Points on the soles are followed and the hips lifted by what the lowest is under the
+floor (`standOnFloor`): 0.4 to 0.5 cm left. The new figure is also modelled with its heels
+raised, for a shoe; `standFlat` turns each foot at the ankle until heel and ball are level,
+before the motions are carried over.
+
+### Skin through the pinned bodice
+
+The bodice is pinned: it rides on the skin and does not collide with it. On a figure with soft
+skinning the skin moved out between the pins in the dances, at the chest, the sides and the back.
+
+- Letting the bodice be cloth, held by its top rows alone (`?held=2`), took the skin out of its
+  middle, where the collision then acts. Under the arms there is no room between arm and ribs:
+  the rows under the pinned edge were stretched to 13 to 25 cm in the walk and the run (7 to
+  8.4 pinned), and the pinned edge itself still let 10 to 20 mm of skin through. Not the default.
+- Kept: the body's triangles that lie wholly under the pinned bodice are not drawn (`underBodice`).
+  It is worked out from the dress as it is cut. Under a shirt the body is drawn whole, and again
+  once a cut lets pins go, since either shows what is under the bodice. The collider keeps the
+  whole body.
+- The top edge is measured too (`necklineOf`): under the arms at the sides, 3 cm above the
+  fullest point of the chest in front.
+
+### Results and what is open
+
+Longest edge, `medium`, no shirt, one short run each: Xbot walk 6.7 to 7.5 cm, run 7.7 to 13.1,
+twist 7.6 to 10.8, spin 8.7; new figure walk 6.9, run 8.5, twist 10.3, salsa 17.9, samba 8.4,
+freestyle 7.9, spin 17 to 23. 7.5 to 9 ms a frame on both.
+
+- In the spin's crouch the new figure's hands go to the floor under the hem and come up inside
+  the skirt, which then lies over the forearm. The hand is not in the body there, so the rule
+  above does not see it.
+- Leaning forward, the chest above the top edge shows; a strip of 8 mm under the edge is still
+  drawn and can show.
+- Not looked at with the new figure: cloth-cloth contact, `high`, a cut through the bodice.
+

@@ -4,3 +4,5 @@ dist
 # Mixamo downloads: converted with tools/convert_dance.ts, not redistributed
 tools/mixamo
 training/
+# A second figure for the character demo: licensed for use, not for passing the file on
+public/models/girl.fbx

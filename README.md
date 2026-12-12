@@ -234,9 +234,17 @@ one the dress demo takes 11 ms a step at `high` and two sheets run at 0.87x (`do
   (`damping`, `velocitySmoothing`), as the authors' demo does.
 - The page's widget puts a dress on three.js's Xbot and plays its clips and five dance clips.
   The dress's bodice is pinned to the skin, the skirt is free, and the character's meshes are the
-  collider; the hands collide as mittens, and the arms are opened by a degree or two where a clip
-  rests a hand closer to the thigh than the cloth needs. A T-shirt sewn from two flat panels can
-  be worn over it, and both garments can be cut by dragging across them.
+  collider; the hands collide as mittens. A T-shirt sewn from two flat panels can be worn over
+  it, and both garments can be cut by dragging across them.
+- The same clothes and motions go on a second figure with Mixamo's bones: put one at
+  `public/models/girl.fbx` and a Character choice appears. The one it was built with may not be
+  passed on, so none is in the repository or on the published page. Nothing is set by hand for
+  it: the neckline, the feet and the clearances below are measured from its mesh and skeleton.
+- A clip moves the body's parts through one another (a hand through a thigh by 6 to 10 cm in the
+  twist), and more so on a body it was not made for. The colliders then meet inside the cloth
+  and it is carried off. The demo corrects the pose before each step: the arms are opened where
+  a hand or forearm is in the legs or the trunk or closer than the cloth needs, and the hips are
+  lifted where a foot is under the floor (see "Another figure" in the notes).
 - Known limits there: the shirt and the dress do not feel each other (the drawing hides it with
   `layerGarments`), and cloth-cloth contact is off (`?contact=1` turns it on; it about doubles the
   frame time while the character moves, more with the shirt).

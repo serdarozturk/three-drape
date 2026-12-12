@@ -1,8 +1,9 @@
 /**
  * /?character: a dress on an animated, skinned character.
  *
- * The character (three.js' Xbot) is a mesh collider; the dress is a tube fitted around its body.
- * The bodice is pinned and skinned to the same bones as the body under it, the skirt hangs free.
+ * The character (three.js' Xbot, or another figure with Mixamo's bones: the Character choice) is
+ * a mesh collider; the dress is a tube fitted around its body. The bodice is pinned and skinned
+ * to the same bones as the body under it, the skirt hangs free.
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -18,6 +19,12 @@ import { Drape, SmoothSurface, cutAlong, splitEdges, layerGarments, type DrapeCl
 const TORSO = /(Hips|Spine|Spine1|Spine2|LeftUpLeg|RightUpLeg|LeftLeg|RightLeg)$/;
 /** Heights in the character's standing pose, in metres. */
 const NECKLINE = 1.36;
+/**
+ * Rows at the top of the dress that are pinned to the body; by default the whole bodice, down to
+ * the waist. `?held=2` leaves the rest of the bodice to the solver, as the skirt is: it then
+ * collides with the body, but under the arms it has no room between arm and ribs and is dragged.
+ */
+const HELD_ROWS = Number(new URLSearchParams(location.search).get('held') ?? Infinity);
 const WAIST = 1.1;
 /** Seconds the arms take to come down onto a newly cut dress. */
 const ARMS_DOWN = 1;
@@ -45,6 +52,31 @@ function sampleBody(meshes: THREE.SkinnedMesh[], bones = TORSO): BodySample {
     }
   }
   return { positions: Float32Array.from(positions), mesh: owner, vertex: Uint32Array.from(vertex) };
+}
+
+/**
+ * Where the top of the dress goes on a figure standing with its arms out. At the sides it passes
+ * under the arms, so no higher than that; in front it goes over the fullest part of the chest
+ * (3 cm above the point of the trunk that is furthest forward). Neither is lower than NECKLINE.
+ */
+function necklineOf(meshes: THREE.SkinnedMesh[]) {
+  const point = new THREE.Vector3();
+  let armpit = Infinity, forward = -Infinity, fullest = 0;
+  for (const mesh of meshes) {
+    const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+    for (let i = 0; i < skinIndex.count; i++) {
+      let best = 0;
+      for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+      const name = mesh.skeleton.bones[skinIndex.getComponent(i, best)].name;
+      const arm = /(Left|Right)Arm$/.test(name);
+      if (!arm && !/Spine\d?$/.test(name)) continue;
+      mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+      if (arm) armpit = Math.min(armpit, point.y);
+      else if (point.z > forward) { forward = point.z; fullest = point.y; }
+    }
+  }
+  const sides = Math.max(NECKLINE, Math.min(fullest + 0.03, armpit - 0.01));
+  return { sides, front: Math.max(sides, fullest + 0.03) };
 }
 
 /** Outline of the body at one height: a centre and the largest radius in each direction around it. */
@@ -97,6 +129,86 @@ const QUALITY: Record<string, { segments: number; smooth: number }> = {
 };
 
 /**
+ * Some figures are modelled standing on the balls of their feet, as in heeled shoes, and the
+ * motions are made for flat feet: every clip then walks on tiptoe. This turns each foot about its
+ * ankle until the heel is as low as the ball, and the toes back by as much so that they stay on
+ * the ground, in the pose the figure is in (its rest pose, which the motions are carried over
+ * from). A foot that is flat already is not turned. The hips are then moved so that the figure
+ * stands on the ground its root is on.
+ */
+function standFlat(root: THREE.Object3D) {
+  root.updateMatrixWorld(true);
+  const meshes: THREE.SkinnedMesh[] = [];
+  root.traverse((object) => (object as THREE.SkinnedMesh).isSkinnedMesh && meshes.push(object as THREE.SkinnedMesh));
+  const point = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+  // The lowest point of what the bones named by `part` move most, as the vertices are now.
+  const lowest = (part: RegExp, where?: (at: THREE.Vector3) => boolean) => {
+    let low = Infinity;
+    for (const mesh of meshes) {
+      mesh.skeleton.update();
+      const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+      for (let i = 0; i < skinIndex.count; i++) {
+        let best = 0;
+        for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+        if (!part.test(mesh.skeleton.bones[skinIndex.getComponent(i, best)].name)) continue;
+        mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+        if (!where || where(point)) low = Math.min(low, point.y);
+      }
+    }
+    return low;
+  };
+  const turn = (bone: THREE.Object3D, axis: THREE.Vector3, angle: number) => {
+    const world = bone.getWorldQuaternion(new THREE.Quaternion());
+    const above = bone.parent!.getWorldQuaternion(new THREE.Quaternion());
+    bone.quaternion.copy(above.invert()).multiply(new THREE.Quaternion().setFromAxisAngle(axis, angle)).multiply(world);
+    root.updateMatrixWorld(true);
+  };
+  for (const side of ['Left', 'Right']) {
+    let foot: THREE.Object3D | undefined, toes: THREE.Object3D | undefined;
+    root.traverse((object) => {
+      if (new RegExp(`${side}Foot$`).test(object.name)) foot = object;
+      if (new RegExp(`${side}ToeBase$`).test(object.name)) toes = object;
+    });
+    if (!foot || !toes) continue;
+    const ankle = foot.getWorldPosition(new THREE.Vector3());
+    const forward = toes.getWorldPosition(new THREE.Vector3()).sub(ankle).setY(0).normalize();
+    const axis = new THREE.Vector3().crossVectors(forward, up).normalize(); // turning about it lifts the toes
+    const footPart = new RegExp(`${side}Foot$`), toePart = new RegExp(`${side}Toe`);
+    // How much higher the heel stands than the ball, with the foot turned by `angle` and the toes back.
+    const footRest = foot.quaternion.clone(), toesRest = toes.quaternion.clone();
+    const pose = (angle: number) => {
+      foot!.quaternion.copy(footRest);
+      toes!.quaternion.copy(toesRest);
+      root.updateMatrixWorld(true);
+      turn(foot!, axis, angle);
+      turn(toes!, axis, -angle);
+    };
+    const heelOverBall = (angle: number) => {
+      pose(angle);
+      const heel = lowest(footPart, (at) => at.clone().sub(foot!.getWorldPosition(new THREE.Vector3())).dot(forward) < 0);
+      return heel - lowest(toePart);
+    };
+    if (!(heelOverBall(0) > 0.005)) { pose(0); continue; } // flat already (or no toes to go by)
+    let low = 0, high = Math.PI / 3;
+    for (let step = 0; step < 12; step++) {
+      const middle = 0.5 * (low + high);
+      if (heelOverBall(middle) > 0) low = middle; else high = middle;
+    }
+    pose(0.5 * (low + high));
+  }
+  // Back onto the ground: the hips come down by what the soles now stand above it.
+  let hips: THREE.Object3D | undefined;
+  root.traverse((object) => { if (!hips && /Hips$/.test(object.name)) hips = object; });
+  const height = lowest(/./);
+  if (hips && Number.isFinite(height)) {
+    const at = hips.getWorldPosition(new THREE.Vector3());
+    at.y -= height - root.getWorldPosition(new THREE.Vector3()).y;
+    hips.position.copy(hips.parent!.worldToLocal(at));
+    root.updateMatrixWorld(true);
+  }
+}
+
+/**
  * Make a clip end where it starts. The run's last key has the right forearm 5 degrees (the left
  * 1.5) off its first key, so every 0.7 s, when the clip starts over, the hands jump some
  * centimetres in one frame. The difference is spread over the clip's last keys: each gets a
@@ -135,23 +247,31 @@ function closeLoop(clip: THREE.AnimationClip, keys = 6) {
   }
 }
 
-interface DressShape { segments: number; hem: number; flare: number; ease: number; neckline: number }
+interface DressShape { segments: number; hem: number; flare: number; ease: number; neckline: number; front?: number; held?: number }
 
 /** A tube around the body from the neckline to the hem; rows above the waist are the bodice. */
 function buildDress(body: BodySample, shape: DressShape) {
   const { segments, hem, flare, ease, neckline } = shape;
+  const front = shape.front ?? neckline;
   const band = neckline < NECKLINE ? 0.003 : 0.008; // a waistband under a shirt lies closer to the body
   const spacing = (2 * Math.PI * 0.16) / segments; // about square cells at the waist
   const rows = Math.max(4, Math.round((neckline - hem) / spacing));
   const positions = new Float32Array((rows + 1) * segments * 3);
   const pinned: number[] = [];
+  const held = shape.held ?? Infinity; // rows from the top that are pinned
+  let above = 0; // rows of the bodice
   const waist = bodyRing(body, WAIST, segments);
   for (let r = 0; r <= rows; r++) {
-    const height = neckline + ((hem - neckline) * r) / rows;
-    const ring = bodyRing(body, height, segments);
-    const bodice = height >= WAIST - 1e-6;
+    const level = neckline + ((hem - neckline) * r) / rows;
+    const bodice = level >= WAIST - 1e-6;
+    const flat = bodyRing(body, level, segments);
     for (let s = 0; s < segments; s++) {
       const angle = ((s + 0.5) / segments) * 2 * Math.PI;
+      // The top edge rises from the sides to `front` (the figure faces +z), and the rows of the
+      // bodice under it by as much as they are above the waist.
+      const rise = bodice ? (front - neckline) * Math.max(0, Math.sin(angle)) ** 2 * (level - WAIST) / (neckline - WAIST) : 0;
+      const height = level + rise;
+      const ring = rise > 1e-4 ? bodyRing(body, height, segments) : flat;
       let radius = ring.radius[s] + (bodice ? band : ease);
       let cx = ring.cx, cz = ring.cz;
       if (!bodice) {
@@ -163,7 +283,7 @@ function buildDress(body: BodySample, shape: DressShape) {
       }
       const at = r * segments + s;
       positions.set([cx + radius * Math.cos(angle), height, cz + radius * Math.sin(angle)], 3 * at);
-      if (bodice) pinned.push(at);
+      if (bodice) { above = r + 1; if (r < held) pinned.push(at); }
     }
   }
   const index: number[] = [];
@@ -178,7 +298,7 @@ function buildDress(body: BodySample, shape: DressShape) {
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setIndex(index);
   geometry.computeVertexNormals();
-  return { geometry, pinned, rows };
+  return { geometry, pinned, rows, above };
 }
 
 /**
@@ -348,6 +468,9 @@ export async function run(ui: Widget) {
   renderer.setSize(stage.clientWidth, stage.clientHeight);
   renderer.shadowMap.enabled = true;
   stage.prepend(renderer.domElement);
+  // What to take away again when the demo is started over with another figure (see `startOver`).
+  const found = new Set(Array.from(stage.children)), ending = new AbortController();
+  let started = false, over = false;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x14161a);
@@ -446,9 +569,45 @@ export async function run(ui: Widget) {
     return;
   }
 
+  // `?character=girl`: another figure, rigged by Mixamo (public/models/girl.fbx), in place of the
+  // Xbot. It has no motion of its own: the Xbot's clips and the dances are carried over to it.
+  // The model is not in the repository (its licence does not allow passing the file on): the
+  // choice is offered only where the file is there. A server that answers a missing file with
+  // the page itself is not taken for it.
+  const second = await fetch(`${assets}models/girl.fbx`, { method: 'HEAD' })
+    .then((answer) => answer.ok && !/text\/html/.test(answer.headers.get('content-type') ?? ''), () => false);
+  let other: THREE.Object3D | undefined;
+  if (second && query.get('character') === 'girl') {
+    try {
+      const { FBXLoader } = await import('three/addons/loaders/FBXLoader.js');
+      const figure = await new FBXLoader().loadAsync(`${assets}models/girl.fbx`);
+      // The file counts in centimetres. The dress and the shirt are cut at heights measured on the
+      // Xbot, so the figure is brought to the Xbot's size: its shoulders to the same height.
+      const shoulder = (root: THREE.Object3D) => {
+        root.updateMatrixWorld(true);
+        const at = new THREE.Vector3();
+        root.traverse((object) => { if (/LeftArm$/.test(object.name)) object.getWorldPosition(at); });
+        return at.y;
+      };
+      figure.scale.setScalar(0.01);
+      standFlat(figure);
+      figure.scale.multiplyScalar(shoulder(gltf.scene) / shoulder(figure));
+      figure.traverse((object) => {
+        const mesh = object as THREE.Mesh;
+        if (mesh.isMesh) mesh.material = new THREE.MeshStandardMaterial({ color: 0xd9a48f, roughness: 0.75 });
+      });
+      other = new THREE.Group().add(figure);
+    } catch (error) {
+      status.textContent = 'Could not start';
+      stats.hidden = false;
+      stats.textContent = String(error);
+      return;
+    }
+  }
+
   // Two copies of the character. `actor` is animated and simulated against; `shown` is drawn and
   // takes over a pose only when the cloth for that pose has arrived, so the two never disagree.
-  const shown = gltf.scene;
+  const shown = other ?? gltf.scene;
   const actor = cloneSkinned(shown);
   shown.traverse((object) => {
     object.castShadow = object.receiveShadow = true;
@@ -476,9 +635,6 @@ export async function run(ui: Widget) {
   const armsOut = pose();
 
   const mixer = new THREE.AnimationMixer(actor);
-  const clips = gltf.animations.filter((clip) => clip.duration > 0.5); // the rest are single poses
-  clips.forEach(closeLoop);
-  const actions = Object.fromEntries(clips.map((clip) => [clip.name, mixer.clipAction(clip)]));
   /*
    * Dances: Mixamo clips, each fetched when it is first picked, as `.dance` files (the motion
    * alone, made from the FBX by tools/convert_dance.ts). The bones have the same names as this
@@ -488,8 +644,52 @@ export async function run(ui: Widget) {
    * skeletons, and each key is rewritten as the local rotation that gives this model's bone that turn.
    */
   const restLocal = new Map(actorBones.map((bone, index) => [bone.name, armsOut[index].q]));
+  type Motion = {
+    duration: number; keys: number; root: number[]; hips: string; positions: Float32Array;
+    bones: Map<string, { rest: THREE.Quaternion; turns: ArrayLike<number>; keys: number }>;
+  };
+  // The dances are written for the frame the Xbot's hips hang in. Another figure's hips hang in
+  // a frame of its own and at another height: `fromXbot` turns the one into the other, `stride`
+  // is how much further its hips travel. Both are nothing for the Xbot itself.
+  const fromXbot = new THREE.Quaternion();
+  let stride = 1;
+  if (other) {
+    const frame = (root: THREE.Object3D) => {
+      root.updateMatrixWorld(true);
+      const hips = bonesOf(root).find((bone) => /Hips$/.test(bone.name))!;
+      const turn = hips.parent!.getWorldQuaternion(new THREE.Quaternion());
+      const size = hips.parent!.getWorldScale(new THREE.Vector3()).y;
+      return { turn, height: hips.getWorldPosition(new THREE.Vector3()).y / size };
+    };
+    const ours = frame(actor), theirs = frame(gltf.scene);
+    fromXbot.copy(ours.turn).invert().multiply(theirs.turn);
+    stride = ours.height / theirs.height;
+  }
+  /** A clip of the Xbot's as a motion to carry over: its bones' rotations and its hips' positions, 30 keys a second. */
+  const readClip = (clip: THREE.AnimationClip): Motion => {
+    const source = gltf.scene, bones = bonesOf(source);
+    const hips = bones.find((bone) => /Hips$/.test(bone.name))!;
+    const rest = bones.map((bone) => bone.quaternion.clone()), hipsRest = hips.position.clone();
+    const keys = Math.max(2, Math.round(clip.duration * 30) + 1);
+    const sampler = new THREE.AnimationMixer(source);
+    sampler.clipAction(clip).play();
+    const turns = bones.map(() => new Float32Array(4 * keys)), positions = new Float32Array(3 * keys);
+    for (let k = 0; k < keys; k++) {
+      sampler.setTime((clip.duration * k) / (keys - 1) * 0.9999);
+      bones.forEach((bone, index) => bone.quaternion.toArray(turns[index], 4 * k));
+      hips.position.toArray(positions, 3 * k);
+    }
+    sampler.stopAllAction();
+    sampler.uncacheRoot(source);
+    bones.forEach((bone, index) => bone.quaternion.copy(rest[index]));
+    hips.position.copy(hipsRest);
+    return {
+      duration: clip.duration, keys, root: [0, 0, 0, 1], hips: hips.name, positions,
+      bones: new Map(bones.map((bone, index) => [bone.name, { rest: rest[index], turns: turns[index], keys }])),
+    };
+  };
   /** A `.dance` file (see tools/convert_dance.ts): the hips' positions and every bone's rotations, 30 keys a second. */
-  const readDance = (file: ArrayBuffer) => {
+  const readDance = (file: ArrayBuffer): Motion => {
     const length = new DataView(file).getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(file, 4, length))) as {
       duration: number; keys: number; root: number[]; hips: string; bones: { name: string; rest: number[]; keys: number }[];
@@ -504,12 +704,12 @@ export async function run(ui: Widget) {
     }));
     return { ...header, positions, bones };
   };
-  const retarget = (name: string, dance: ReturnType<typeof readDance>) => {
+  const retarget = (name: string, dance: Motion) => {
     const { keys } = dance;
     const times = Float32Array.from({ length: keys }, (_, k) => (dance.duration * k) / (keys - 1));
     const hips = actorBones.find((bone) => bone.name === dance.hips)!;
     // Rest rotations in the world, theirs and ours, for every bone both skeletons have.
-    const order: { name: string; parent: number; theirs: { rest: THREE.Quaternion; turns: Int16Array; keys: number }; theirRest: THREE.Quaternion; ourRest: THREE.Quaternion; out: Float32Array }[] = [];
+    const order: { name: string; parent: number; theirs: { rest: THREE.Quaternion; turns: ArrayLike<number>; keys: number }; theirRest: THREE.Quaternion; ourRest: THREE.Quaternion; out: Float32Array }[] = [];
     const theirRoot = new THREE.Quaternion().fromArray(dance.root);
     const walk = (bone: THREE.Object3D, parent: number) => {
       const theirs = dance.bones.get(bone.name);
@@ -518,7 +718,7 @@ export async function run(ui: Widget) {
       order.push({
         name: bone.name, parent, theirs,
         theirRest: (above ? above.theirRest.clone() : theirRoot.clone()).multiply(theirs.rest),
-        ourRest: (above ? above.ourRest.clone() : new THREE.Quaternion()).multiply(restLocal.get(bone.name)!),
+        ourRest: (above ? above.ourRest.clone() : fromXbot.clone().invert()).multiply(restLocal.get(bone.name)!),
         out: new Float32Array(4 * keys),
       });
       const index = order.length - 1;
@@ -533,7 +733,7 @@ export async function run(ui: Widget) {
         local.set(packed[at], packed[at + 1], packed[at + 2], packed[at + 3]).normalize();
         theirWorld[index].copy(bone.parent < 0 ? theirRoot : theirWorld[bone.parent]).multiply(local);
         ourWorld[index].copy(theirWorld[index]).multiply(inverse.copy(bone.theirRest).invert()).multiply(bone.ourRest);
-        if (bone.parent < 0) local.copy(ourWorld[index]);
+        if (bone.parent < 0) local.copy(fromXbot).multiply(ourWorld[index]);
         else local.copy(inverse.copy(ourWorld[bone.parent]).invert()).multiply(ourWorld[index]);
         local.normalize().toArray(bone.out, 4 * k);
       });
@@ -541,10 +741,16 @@ export async function run(ui: Widget) {
     const tracks: THREE.KeyframeTrack[] = order.map((bone) => new THREE.QuaternionKeyframeTrack(`${bone.name}.quaternion`, times, bone.out));
     // The hips also move. Both files count in centimetres under the hips, so only their parent's turn applies.
     const point = new THREE.Vector3(), values = new Float32Array(3 * keys);
-    for (let k = 0; k < keys; k++) point.fromArray(dance.positions, 3 * k).applyQuaternion(theirRoot).toArray(values, 3 * k);
+    for (let k = 0; k < keys; k++) {
+      point.fromArray(dance.positions, 3 * k).applyQuaternion(theirRoot).applyQuaternion(fromXbot).multiplyScalar(stride).toArray(values, 3 * k);
+    }
     tracks.push(new THREE.VectorKeyframeTrack(`${hips.name}.position`, times, values));
     return new THREE.AnimationClip(name, dance.duration, tracks);
   };
+  const clips = gltf.animations.filter((clip) => clip.duration > 0.5) // the rest are single poses
+    .map((clip) => (other ? retarget(clip.name, readClip(clip)) : clip));
+  clips.forEach(closeLoop);
+  const actions = Object.fromEntries(clips.map((clip) => [clip.name, mixer.clipAction(clip)]));
   const loadDance = async (name: string) => {
     if (actions[name]) return actions[name].getClip();
     const response = await fetch(`${assets}models/dances/${name}.dance`);
@@ -646,74 +852,187 @@ export async function run(ui: Widget) {
   });
   // The clips rest the hands a few millimetres off the thighs, closer than the two collision
   // margins and the cloth between them need: the cloth then has nowhere to be but inside the leg
-  // or outside the hand. So after every animation update the arms are opened at the shoulder by
-  // the degree or two that gives the cloth its room.
+  // or outside the hand. And a motion made for one figure, played on another with wider hips or
+  // narrower shoulders, takes the hand and the forearm through the body itself: the skirt between
+  // them ends up over the arm and is carried about. So after every animation update the arms are
+  // opened at the shoulder by what gives the cloth its room, against the thighs and the trunk.
   const bonesNamed = (pattern: RegExp) => actorBones.find((bone) => pattern.test(bone.name)) as THREE.Bone | undefined;
-  const clearance = ['Left', 'Right'].map((name, side) => {
-    const thigh = bonesNamed(new RegExp(`${name}UpLeg$`)), knee = bonesNamed(new RegExp(`${name}Leg$`));
-    const arm = bonesNamed(new RegExp(`${name}Arm$`));
-    // A spread of the mitten's corners is enough to find its nearest one.
-    const points = hullPoints[side].filter((_, i) => i % Math.max(1, Math.floor(hullPoints[side].length / 80)) === 0);
-    return { thigh, knee, arm, hand: handBones[side], points, radius: new Float32Array(8), angle: 0 };
-  });
-  const thighStart = new THREE.Vector3(), thighEnd = new THREE.Vector3(), along = new THREE.Vector3();
-  const probe = new THREE.Vector3(), outward = new THREE.Vector3(), shoulder = new THREE.Vector3(), wrist = new THREE.Vector3();
-  const turn = new THREE.Quaternion(), parentTurn = new THREE.Quaternion();
-  /** Distance from the thigh's axis and position along it (0 at the hip, 1 at the knee) of `probe`; sets `outward`. */
-  const fromThigh = () => {
-    const t = THREE.MathUtils.clamp(outward.subVectors(probe, thighStart).dot(along) / along.lengthSq(), 0, 1);
-    outward.subVectors(probe, thighStart).addScaledVector(along, -t);
-    return { distance: outward.length(), t };
-  };
+  /**
+   * How thick a part of the body is around its bone: the largest distance of the skin that
+   * follows the bone from the line to the next joint, by position along the line and direction
+   * around it, in the bone's own frame (so it holds in every pose).
+   */
+  const ALONG = 8, AROUND = 16;
+  type Part = { bone: THREE.Bone; axis: THREE.Vector3; u: THREE.Vector3; v: THREE.Vector3; from: number; to: number; radius: Float32Array; scale: number };
   actor.updateMatrixWorld(true);
-  for (const leg of clearance) {
-    if (!leg.thigh || !leg.knee) continue;
-    leg.thigh.getWorldPosition(thighStart);
-    along.subVectors(leg.knee.getWorldPosition(thighEnd), thighStart);
-    // How thick the thigh is along its length, from the skin that follows it.
+  const profile = (bone: THREE.Bone | undefined, next: THREE.Object3D | undefined): Part | null => {
+    if (!bone || !next) return null;
+    const inverse = bone.matrixWorld.clone().invert();
+    const axis = next.getWorldPosition(new THREE.Vector3()).applyMatrix4(inverse).normalize();
+    const u = new THREE.Vector3(1, 0, 0);
+    if (Math.abs(axis.x) > 0.9) u.set(0, 1, 0);
+    u.addScaledVector(axis, -u.dot(axis)).normalize();
+    const v = new THREE.Vector3().crossVectors(axis, u);
+    const points: number[] = [];
+    const at = new THREE.Vector3();
     for (const mesh of skinned(actor)) {
       const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
       for (let i = 0; i < skinIndex.count; i++) {
         let best = 0;
         for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
-        if (mesh.skeleton.bones[skinIndex.getComponent(i, best)] !== leg.thigh) continue;
-        mesh.getVertexPosition(i, probe).applyMatrix4(mesh.matrixWorld);
-        const { distance, t } = fromThigh();
-        const bin = Math.min(7, Math.floor(8 * t));
-        leg.radius[bin] = Math.max(leg.radius[bin], distance);
+        if (mesh.skeleton.bones[skinIndex.getComponent(i, best)] !== bone) continue;
+        mesh.getVertexPosition(i, at).applyMatrix4(mesh.matrixWorld).applyMatrix4(inverse);
+        points.push(at.dot(axis), Math.atan2(at.dot(v), at.dot(u)), Math.hypot(at.dot(u), at.dot(v)));
       }
     }
-  }
-  /** Open the arms where a hand is closer to its thigh than the cloth needs. Call after the mixer. */
+    if (points.length < 9) return null;
+    let from = Infinity, to = -Infinity;
+    for (let i = 0; i < points.length; i += 3) { from = Math.min(from, points[i]); to = Math.max(to, points[i]); }
+    const radius = new Float32Array(ALONG * AROUND).fill(-1);
+    for (let i = 0; i < points.length; i += 3) {
+      const row = Math.min(ALONG - 1, Math.floor((ALONG * (points[i] - from)) / (to - from)));
+      const column = Math.floor(((points[i + 1] / (2 * Math.PI) + 1) % 1) * AROUND) % AROUND;
+      radius[row * AROUND + column] = Math.max(radius[row * AROUND + column], points[i + 2]);
+    }
+    // A direction no vertex lies in takes the larger of its neighbours'.
+    for (let pass = 0; pass < AROUND; pass++) {
+      for (let row = 0; row < ALONG; row++) {
+        for (let column = 0; column < AROUND; column++) {
+          if (radius[row * AROUND + column] >= 0) continue;
+          const left = radius[row * AROUND + (column + AROUND - 1) % AROUND], right = radius[row * AROUND + (column + 1) % AROUND];
+          if (left >= 0 || right >= 0) radius[row * AROUND + column] = Math.max(left, right);
+        }
+      }
+    }
+    return { bone, axis, u, v, from, to, radius, scale: bone.getWorldScale(new THREE.Vector3()).x };
+  };
+  const trunkParts = [
+    profile(bonesNamed(/Hips$/), bonesNamed(/Spine$/)), profile(bonesNamed(/Spine$/), bonesNamed(/Spine1$/)),
+    profile(bonesNamed(/Spine1$/), bonesNamed(/Spine2$/)), profile(bonesNamed(/Spine2$/), bonesNamed(/Neck$/)),
+  ].filter((part): part is Part => !!part);
+  // Both legs for each hand: bent over, a hand reaches the other knee as easily as its own.
+  const legParts = ['Left', 'Right'].flatMap((name) => [
+    profile(bonesNamed(new RegExp(`${name}UpLeg$`)), bonesNamed(new RegExp(`${name}Leg$`))),
+    profile(bonesNamed(new RegExp(`${name}Leg$`)), bonesNamed(new RegExp(`${name}Foot$`))),
+  ]).filter((part): part is Part => !!part);
+  const clearance = ['Left', 'Right'].map((name, side) => {
+    const arm = bonesNamed(new RegExp(`${name}Arm$`)), forearm = bonesNamed(new RegExp(`${name}ForeArm$`));
+    // A spread of the mitten's corners is enough to find its nearest one.
+    const points = hullPoints[side].filter((_, i) => i % Math.max(1, Math.floor(hullPoints[side].length / 80)) === 0);
+    // The forearm, as points on its skin: where the skin that follows it lies around its line, in its own frame.
+    const skin: THREE.Vector3[] = [];
+    if (forearm) {
+      const inverse = forearm.matrixWorld.clone().invert(), at = new THREE.Vector3();
+      for (const mesh of skinned(actor)) {
+        const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+        for (let i = 0; i < skinIndex.count; i++) {
+          let best = 0;
+          for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+          if (mesh.skeleton.bones[skinIndex.getComponent(i, best)] !== forearm) continue;
+          skin.push(mesh.getVertexPosition(i, at).applyMatrix4(mesh.matrixWorld).applyMatrix4(inverse).clone());
+        }
+      }
+    }
+    const forearmPoints = skin.filter((_, i) => i % Math.max(1, Math.floor(skin.length / 60)) === 0);
+    return { parts: [...legParts, ...trunkParts], arm, forearm, hand: handBones[side], points, forearmPoints, angle: 0, nearest: Infinity, turn: new THREE.Vector3() };
+  });
+  const probe = new THREE.Vector3(), outward = new THREE.Vector3(), shoulder = new THREE.Vector3(), wrist = new THREE.Vector3();
+  const turn = new THREE.Quaternion(), parentTurn = new THREE.Quaternion(), toPart = new THREE.Matrix4(), partInverse = new THREE.Matrix4();
+  /** Open the arms where a hand or a forearm is closer to the body than the cloth needs. Call after the mixer. */
   const clearHands = () => {
     if (query.get('clear') === '0') return;
     actor.updateMatrixWorld(true);
     const wanted = 2 * settings.margin + 0.012 + settings.handGap;
-    for (const leg of clearance) {
-      if (!leg.thigh || !leg.knee || !leg.arm || !leg.hand) continue;
-      leg.thigh.getWorldPosition(thighStart);
-      along.subVectors(leg.knee.getWorldPosition(thighEnd), thighStart);
+    for (const side of clearance) {
+      if (!side.arm || !side.hand) continue;
       let nearest = Infinity;
       const away = new THREE.Vector3();
-      for (const point of leg.points) {
-        probe.copy(point).applyMatrix4(leg.hand.matrixWorld);
-        const { distance, t } = fromThigh();
-        const gap = distance - leg.radius[Math.min(7, Math.floor(8 * t))];
-        if (gap < nearest) {
-          nearest = gap;
-          away.copy(outward).normalize();
+      for (const part of side.parts) {
+        partInverse.copy(part.bone.matrixWorld).invert();
+        for (const [bone, points] of [[side.hand, side.points], [side.forearm, side.forearmPoints]] as const) {
+          if (!bone) continue;
+          toPart.multiplyMatrices(partInverse, bone.matrixWorld);
+          for (const point of points) {
+            probe.copy(point).applyMatrix4(toPart);
+            const t = probe.dot(part.axis);
+            const x = probe.dot(part.u), y = probe.dot(part.v);
+            // The part's thickness there, blended between the directions and positions it was
+            // measured at: taken from the nearest one alone it jumps as the arm moves, and the arm with it.
+            const row = THREE.MathUtils.clamp((ALONG * (t - part.from)) / (part.to - part.from) - 0.5, 0, ALONG - 1);
+            const column = ((Math.atan2(y, x) / (2 * Math.PI) + 1) % 1) * AROUND - 0.5 + AROUND;
+            const r0 = Math.floor(row), r1 = Math.min(ALONG - 1, r0 + 1), c0 = Math.floor(column) % AROUND, c1 = (c0 + 1) % AROUND;
+            const fr = row - r0, fc = column - Math.floor(column);
+            const thick = (1 - fr) * ((1 - fc) * part.radius[r0 * AROUND + c0] + fc * part.radius[r0 * AROUND + c1])
+              + fr * ((1 - fc) * part.radius[r1 * AROUND + c0] + fc * part.radius[r1 * AROUND + c1]);
+            // Past an end of the part the distance is to that end, so that nothing changes at once there either.
+            const past = Math.max(part.from - t, t - part.to, 0);
+            const beside = Math.hypot(x, y) - thick;
+            const gap = (past > 0 ? Math.hypot(Math.max(beside, 0), past) : beside) * part.scale;
+            nearest = Math.min(nearest, gap);
+            // Which way is out: from all that is too near, the nearer the more. From the nearest
+            // point alone the direction jumps when that passes from one part of the body to another.
+            const lacking = wanted - gap;
+            if (lacking > 0) {
+              outward.copy(part.u).multiplyScalar(x).addScaledVector(part.v, y).transformDirection(part.bone.matrixWorld);
+              away.addScaledVector(outward, lacking * lacking);
+            }
+          }
         }
       }
-      leg.arm.getWorldPosition(shoulder);
-      leg.hand.getWorldPosition(wrist).sub(shoulder);
+      side.arm.getWorldPosition(shoulder);
+      side.hand.getWorldPosition(wrist).sub(shoulder);
       const target = Math.min(0.35, Math.max(0, wanted - nearest) / wrist.length());
-      // Eased, so that a hand brushing past the thigh does not make the arm twitch.
-      leg.angle += (target - leg.angle) * 0.25;
-      if (leg.angle < 1e-4) continue;
-      turn.setFromAxisAngle(probe.crossVectors(wrist, away).normalize(), leg.angle);
-      leg.arm.parent!.getWorldQuaternion(parentTurn);
-      leg.arm.quaternion.premultiply(parentTurn).premultiply(turn).premultiply(parentTurn.invert());
+      // The turn (its axis times its angle) follows what is wanted, quickly when it grows and
+      // slowly back. Following at 0.4 of the way a step, a hand swung at the thigh was in the
+      // skirt before the arm had opened, and carried it up (new figure, walk into twist).
+      outward.crossVectors(wrist, away);
+      if (outward.lengthSq() > 1e-12) outward.normalize().multiplyScalar(target); else outward.set(0, 0, 0);
+      side.turn.lerp(outward, outward.lengthSq() > side.turn.lengthSq() ? 0.8 : 0.15);
+      side.angle = side.turn.length();
+      side.nearest = nearest;
+      if (side.angle < 1e-4) continue;
+      turn.setFromAxisAngle(outward.copy(side.turn).normalize(), side.angle);
+      side.arm.parent!.getWorldQuaternion(parentTurn);
+      side.arm.quaternion.premultiply(parentTurn).premultiply(turn).premultiply(parentTurn.invert());
     }
+  };
+
+  // The motions are made for the figure they were recorded on. On another, with other legs and
+  // feet, the same turns of the joints put a foot under the floor. The soles are followed (points
+  // of the skin on each foot and its toes) and the hips lifted by what the lowest is under it.
+  const soles = (() => {
+    const found: { bone: THREE.Bone; points: THREE.Vector3[] }[] = [];
+    const at = new THREE.Vector3();
+    for (const mesh of skinned(actor)) {
+      const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+      const byBone = new Map<THREE.Bone, THREE.Vector3[]>();
+      for (let i = 0; i < skinIndex.count; i++) {
+        let best = 0;
+        for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+        const bone = mesh.skeleton.bones[skinIndex.getComponent(i, best)];
+        if (!/(Foot|Toe)/.test(bone.name)) continue;
+        if (!byBone.has(bone)) byBone.set(bone, []);
+        byBone.get(bone)!.push(mesh.getVertexPosition(i, at).applyMatrix4(mesh.matrixWorld).clone());
+      }
+      for (const [bone, points] of byBone) {
+        const inverse = bone.matrixWorld.clone().invert();
+        const spread = points.filter((_, i) => i % Math.max(1, Math.floor(points.length / 60)) === 0);
+        found.push({ bone, points: spread.map((point) => point.applyMatrix4(inverse)) });
+      }
+    }
+    return found;
+  })();
+  const hipBone = bonesNamed(/Hips$/);
+  const standOnFloor = () => {
+    if (!hipBone || query.get('floor') === '0') return;
+    actor.updateMatrixWorld(true);
+    let low = 0;
+    for (const { bone, points } of soles) {
+      for (const point of points) low = Math.min(low, probe.copy(point).applyMatrix4(bone.matrixWorld).y);
+    }
+    if (low >= 0) return;
+    hipBone.getWorldPosition(probe).y -= low;
+    hipBone.position.copy(hipBone.parent!.worldToLocal(probe));
   };
 
   // Extra margin on the hands (see MeshCollider.vertexMargin), off unless asked for: /?character&hands=0.01
@@ -1046,6 +1365,7 @@ export async function run(ui: Widget) {
         dress!.rest = rest;
         dress!.faces = cut.faces;
         if (pins !== pinned) {
+          underBodice.show(); // the bodice is open now: the body is seen through the cut
           const stays = new Set(pins);
           dress!.pinned = pins;
           attachment!.keep((v) => stays.has(v));
@@ -1336,6 +1656,62 @@ export async function run(ui: Widget) {
   // setting would be lost): they are made once more when this round is done.
   let rebuildAgain = false, settling = false, frozen = false;
   const SETTLE = 0.3; // seconds the cloth is given after the arms are down
+  /*
+   * The bodice is pinned: it rides on the body and does not collide with it, so nothing keeps the
+   * skin under it from showing where the two move apart (a soft body in a dance: at the chest,
+   * the sides, the back). What the bodice covers is therefore not drawn, as tight clothes are
+   * done in games: the body's triangles that lie wholly under it, a little inside its top edge
+   * and above the waist, where the free skirt begins and one can see under it. The collider keeps
+   * the whole body. Worked out from the dress as it is cut, for any figure.
+   */
+  const underBodice = (() => {
+    const meshes = skinned(shown).map((mesh) => {
+      const whole = mesh.geometry.getIndex()?.array ?? Uint32Array.from({ length: mesh.geometry.getAttribute('position').count }, (_, i) => i);
+      mesh.geometry = mesh.geometry.clone(); // the actor's copy, which the collider reads, stays whole
+      return { mesh, whole: Uint32Array.from(whole) };
+    });
+    const show = () => meshes.forEach(({ mesh, whole }) => mesh.geometry.setIndex(new THREE.BufferAttribute(whole, 1)));
+    const hide = (positions: ArrayLike<number>, pinned: number[]) => {
+      show();
+      if (pinned.length < 3 || query.get('skin') === 'all') return;
+      // The bodice by direction around its middle: how high it reaches there.
+      const BINS = 32;
+      let cx = 0, cz = 0;
+      for (const v of pinned) { cx += positions[3 * v]; cz += positions[3 * v + 2]; }
+      cx /= pinned.length; cz /= pinned.length;
+      const bin = (x: number, z: number) => Math.floor(((Math.atan2(z - cz, x - cx) / (2 * Math.PI) + 1) % 1) * BINS) % BINS;
+      const top = new Float32Array(BINS).fill(-Infinity);
+      for (const v of pinned) {
+        const at = bin(positions[3 * v], positions[3 * v + 2]);
+        top[at] = Math.max(top[at], positions[3 * v + 1]);
+      }
+      // A direction with no vertex of its own takes the lower of its neighbours'.
+      const reach = (at: number) => {
+        if (top[at] > -Infinity) return top[at];
+        return Math.min(top[(at + 1) % BINS], top[(at + BINS - 1) % BINS]);
+      };
+      shown.updateMatrixWorld(true);
+      const point = new THREE.Vector3();
+      for (const { mesh, whole } of meshes) {
+        const skinIndex = mesh.geometry.getAttribute('skinIndex'), skinWeight = mesh.geometry.getAttribute('skinWeight');
+        const covered = new Uint8Array(skinIndex.count);
+        for (let i = 0; i < covered.length; i++) {
+          let best = 0;
+          for (let k = 1; k < 4; k++) if (skinWeight.getComponent(i, k) > skinWeight.getComponent(i, best)) best = k;
+          if (/(Arm|Hand)/.test(mesh.skeleton.bones[skinIndex.getComponent(i, best)].name)) continue;
+          mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+          covered[i] = point.y > WAIST + 0.01 && point.y < reach(bin(point.x, point.z)) - 0.008 ? 1 : 0;
+        }
+        const kept: number[] = [];
+        for (let t = 0; t < whole.length; t += 3) {
+          if (!(covered[whole[t]] && covered[whole[t + 1]] && covered[whole[t + 2]])) kept.push(whole[t], whole[t + 1], whole[t + 2]);
+        }
+        mesh.geometry.setIndex(kept);
+      }
+    };
+    return { hide, show };
+  })();
+
   async function rebuild(): Promise<void> {
     if (building || settling) {
       rebuildAgain = true;
@@ -1375,15 +1751,16 @@ export async function run(ui: Widget) {
     drape.placeColliders();
     show(pose());
     const body = sampleBody(skinned(actor));
-    const { geometry, pinned, rows } = buildDress(body, {
+    const top = necklineOf(skinned(actor));
+    const { geometry, pinned, rows, above } = buildDress(body, {
       segments: settings.segments, hem: settings.hem, flare: settings.flare, ease: 0.015,
       // Under a shirt only a waistband is left of the bodice: pinned to the body it does not move
       // as the shirt does, and showed through the shirt's back in the run.
-      neckline: NECKLINE,
+      neckline: top.sides, front: top.front, held: HELD_ROWS,
     });
     dress = {
       rest: Float32Array.from(geometry.getAttribute('position').array), faces: Uint32Array.from(geometry.getIndex()!.array),
-      pinned, segments: settings.segments, rows, top: pinned.length / settings.segments,
+      pinned, segments: settings.segments, rows, top: above,
     };
     const mesh = new THREE.Mesh(geometry, dressMaterial);
     mesh.castShadow = mesh.receiveShadow = true;
@@ -1392,6 +1769,8 @@ export async function run(ui: Widget) {
     try {
       cloth = await drape.addCloth(mesh, { pin: pinned, material: materialSettings });
       attachment = new Attachment(pinned, geometry.getAttribute('position').array, body);
+      // Not under a shirt: cut open, it showed the hole where the body was not drawn.
+      if (settings.shirt) underBodice.show(); else underBodice.hide(geometry.getAttribute('position').array, pinned);
       surface = new SmoothSurface(mesh, settings.smooth);
       mesh.visible = false;
       scene.add(surface.mesh);
@@ -1585,6 +1964,19 @@ export async function run(ui: Widget) {
   const motion = choice('Motion', motions, settings.animation, pick);
   const dance = choice('Dance', DANCES, settings.animation, pick);
   const quality = choice('Quality', Object.keys(QUALITY), settings.quality, (name) => qualityControl.setValue(name));
+  // Another figure is another skeleton, body sample, collider and fit of the clothes: the demo is
+  // started over with it, in the page as it is. The address says which, so that loading the page
+  // again gives the same figure; whatever else it asks for is kept.
+  const figures = ['xbot', 'girl'] as const;
+  const figure = second && query.get('character') === 'girl' ? 'girl' : 'xbot';
+  const character = choice('Character', [...figures], figure, (name) => {
+    if (name === figure) return;
+    if (!started || over) return character.set(figure); // still loading
+    const address = new URL(location.href);
+    if (name === 'xbot') address.searchParams.delete('character'); else address.searchParams.set('character', name);
+    history.replaceState(null, '', address);
+    void startOver();
+  });
   // Light, low in saturation, so each sits with any of the dress colours: cream, blush, sky, sage, butter.
   const SHIRT_COLORS = ['#f2eadb', '#f1d0c8', '#cddff0', '#cfdfc6', '#f3e3ab'];
   const shirtColor = swatches('Shirt colour', SHIRT_COLORS, SHIRT_COLORS[0], (picked) => {
@@ -1637,9 +2029,9 @@ export async function run(ui: Widget) {
   stage.addEventListener('pointerdown', () => {
     engaged = true;
     guide.classList.add('seen');
-  });
-  stage.addEventListener('pointerleave', () => (engaged = false));
-  stage.addEventListener('wheel', (event) => (controls.enableZoom = engaged || event.ctrlKey), { capture: true });
+  }, { signal: ending.signal });
+  stage.addEventListener('pointerleave', () => (engaged = false), { signal: ending.signal });
+  stage.addEventListener('wheel', (event) => (controls.enableZoom = engaged || event.ctrlKey), { capture: true, signal: ending.signal });
   // The buttons glide to the new distance, as the wheel does, and do not jump there. Pressed again
   // on the way, the glide goes on to the further distance.
   let zoomTo = 0, zooming = 0;
@@ -1687,22 +2079,24 @@ export async function run(ui: Widget) {
   const choices = document.createElement('div'), clothes = document.createElement('div'), buttons = document.createElement('div');
   choices.className = clothes.className = 'choices';
   buttons.className = 'actions';
-  choices.append(motion.element, dance.element, quality.element, wind.element, mirrorSwitch.element);
+  choices.append(...(second ? [character.element] : []), motion.element, dance.element, quality.element);
   clothes.append(color.element, length.element, shirtSwitch.element, shirtColor.element);
-  buttons.append(cutAction.element, pauseAction.element, resetAction.element, advancedSwitch.element);
+  buttons.append(cutAction.element, pauseAction.element, resetAction.element, wind.element, mirrorSwitch.element, advancedSwitch.element);
   ui.controls.append(choices, clothes, buttons);
 
 
-  new ResizeObserver(() => {
+  const resized = new ResizeObserver(() => {
     if (!stage.clientWidth || !stage.clientHeight) return;
     camera.aspect = stage.clientWidth / stage.clientHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(stage.clientWidth, stage.clientHeight);
     mirror.getRenderTarget().setSize(mirrorSize()[0], mirrorSize()[1]);
-  }).observe(stage);
+  });
+  resized.observe(stage);
   // Scrolled out of sight, the widget stops stepping: nobody is watching, and it keeps the GPU busy.
   let inSight = true;
-  new IntersectionObserver((entries) => (inSight = entries[entries.length - 1].isIntersecting)).observe(stage);
+  const sighted = new IntersectionObserver((entries) => (inSight = entries[entries.length - 1].isIntersecting));
+  sighted.observe(stage);
 
   /** One display frame of simulation: pose the actor, move the pins, step, then show that pose. */
   const advance = () => {
@@ -1717,6 +2111,7 @@ export async function run(ui: Widget) {
     actor.rotation.y += settings.turn * frame;
     clearHands();
     clearArms();
+    standOnFloor();
     actor.updateMatrixWorld(true);
     attachment!.apply(cloth!);
     shirt?.attachment.apply(shirt.cloth);
@@ -1785,7 +2180,29 @@ export async function run(ui: Widget) {
     fps.since = performance.now();
   };
   let smoothed = 0;
+  /** Take this demo down (its loop, solver, renderer and what it put on the page) and run it again. */
+  async function startOver(): Promise<void> {
+    over = true;
+    settings.paused = true;
+    while (stepping || frozen) await new Promise((resolve) => setTimeout(resolve, 10));
+    renderer.setAnimationLoop(null);
+    clearTimeout(noticeTimer);
+    ending.abort();
+    resized.disconnect();
+    sighted.disconnect();
+    gui.destroy();
+    controls.dispose();
+    drape.dispose();
+    renderer.dispose();
+    renderer.forceContextLoss();
+    for (const child of Array.from(stage.children)) if (!found.has(child)) child.remove();
+    renderer.domElement.remove();
+    trace.remove();
+    ui.controls.replaceChildren();
+    await run(ui);
+  }
   await rebuild(); // here, not earlier: it steps the simulation (see the end of rebuild)
+  started = true;
   renderer.setAnimationLoop((time: number) => {
     countFps();
     schedule.frame = performance.now();
@@ -1843,5 +2260,5 @@ export async function run(ui: Widget) {
     return `${animation}: longest edge ${(longest * 100).toFixed(1)} cm at frame ${longestAt}` +
       `${failedAt ? `, NOT FINITE at frame ${failedAt}` : ''}, ${((performance.now() - started) / frames).toFixed(1)} ms/frame`;
   };
-  Object.assign(window, { raycaster, aim, drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, loadDance, actor, bladePath, cutDress, camera });
+  Object.assign(window, { raycaster, aim, drape, scene, getCloth: () => cloth, getSurface: () => surface, getShirt: () => shirt, playback, settings, actions, advance, playAnimation, bench, slash, loadDance, actor, bladePath, cutDress, camera, clearance });
 }
