@@ -641,9 +641,16 @@ export async function run(ui: Widget) {
     return;
   }
 
-  // `?character=woman`: another figure, rigged by Mixamo (public/models/woman.fbx), in place of
-  // the Xbot. It has no motion of its own: the Xbot's clips and the dances are carried over to it.
-  const figures = ['xbot', 'woman'];
+  // `?character=woman` or `elf`: another figure, rigged by Mixamo (public/models/<name>.fbx), in
+  // place of the Xbot. It has no motion of its own: the Xbot's clips and the dances are carried over to it.
+  const figures = ['xbot', 'woman', 'elf'];
+  // What a model's file does not carry: the pictures that colour a material, which lie beside
+  // it as public/models/<figure>.<material>.png, and the materials that are clear shells.
+  const FIGURES: Record<string, { pictures?: string[]; clear?: string[] }> = {
+    xbot: {},
+    woman: { pictures: ['woman_HighPolyEyesEye_brown'] },
+    elf: { clear: ['cornee'] },
+  };
   const figure = figures.includes(query.get('character') ?? '') ? query.get('character')! : 'xbot';
   let other: THREE.Object3D | undefined;
   if (figure !== 'xbot') {
@@ -660,21 +667,73 @@ export async function run(ui: Widget) {
       };
       loaded.scale.setScalar(0.01);
       // An FBX has a vertex of its own for every corner of every triangle: three times the skin
-      // to pose and to collide with. They are joined again (the normals and the texture
-      // coordinates, which differ across an edge, are not needed for a plain skin).
-      loaded.traverse((object) => {
-        const mesh = object as THREE.SkinnedMesh;
-        if (!mesh.isSkinnedMesh) return;
-        for (const name of Object.keys(mesh.geometry.attributes)) if (!['position', 'skinIndex', 'skinWeight'].includes(name)) mesh.geometry.deleteAttribute(name);
-        mesh.geometry = mergeVertices(mesh.geometry);
+      // to pose and to collide with. They are joined again. What the file says of colour (a
+      // colour for each of its materials: skin, nails, brows, the parts of an eye; a picture
+      // where one lies beside the model) is first written to the vertices, so that the joined
+      // mesh needs neither the file's materials nor its texture coordinates.
+      const skins: THREE.SkinnedMesh[] = [];
+      loaded.traverse((object) => { if ((object as THREE.SkinnedMesh).isSkinnedMesh) skins.push(object as THREE.SkinnedMesh); });
+      for (const mesh of skins) {
+        if (mesh.geometry.getIndex()) mesh.geometry = mesh.geometry.toNonIndexed();
+        const geometry = mesh.geometry, count = geometry.getAttribute('position').count;
+        const materials = (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as THREE.MeshPhongMaterial[];
+        const uv = geometry.getAttribute('uv');
+        const pictures = await Promise.all(materials.map(async (material) => {
+          if (!uv || !FIGURES[figure].pictures?.includes(material.name)) return undefined;
+          const image = await new THREE.ImageLoader().loadAsync(`${assets}models/${figure}.${material.name}.png`);
+          const canvas = document.createElement('canvas');
+          canvas.width = image.width; canvas.height = image.height;
+          const context = canvas.getContext('2d')!;
+          context.drawImage(image, 0, 0);
+          return context.getImageData(0, 0, image.width, image.height);
+        }));
+        // A corner is clear where its picture is, or where its material is a clear shell that
+        // the file gives as solid (the cornea over an eye); a triangle of clear corners is left out.
+        const colours = new Float32Array(3 * count), clear = new Uint8Array(count), colour = new THREE.Color();
+        const groups = geometry.groups.length ? geometry.groups : [{ start: 0, count, materialIndex: 0 }];
+        for (const group of groups) {
+          const material = materials[group.materialIndex ?? 0] ?? materials[0], picture = pictures[group.materialIndex ?? 0];
+          for (let i = group.start; i < Math.min(group.start + group.count, count); i++) {
+            if (picture) {
+              const x = Math.min(picture.width - 1, Math.max(0, Math.floor(uv.getX(i) * picture.width)));
+              const y = Math.min(picture.height - 1, Math.max(0, Math.floor((1 - uv.getY(i)) * picture.height)));
+              const at = 4 * (y * picture.width + x);
+              colour.setRGB(picture.data[at] / 255, picture.data[at + 1] / 255, picture.data[at + 2] / 255, THREE.SRGBColorSpace);
+              clear[i] = picture.data[at + 3] < 128 ? 1 : 0;
+            } else {
+              // A file's colour is what its own renderer lit through the skin; drawn as a plain
+              // surface it is too dark, so the mid tones are raised (black and white stay).
+              colour.copy(material.color);
+              colour.setRGB(colour.r ** 0.7, colour.g ** 0.7, colour.b ** 0.7);
+              clear[i] = FIGURES[figure].clear?.includes(material.name) ? 1 : 0;
+            }
+            colours.set([colour.r, colour.g, colour.b], 3 * i);
+          }
+        }
+        for (const name of Object.keys(geometry.attributes)) if (!['position', 'skinIndex', 'skinWeight'].includes(name)) geometry.deleteAttribute(name);
+        geometry.setAttribute('color', new THREE.BufferAttribute(colours, 3));
+        geometry.clearGroups();
+        const kept: number[] = [];
+        for (let i = 0; i + 2 < count; i += 3) if (!(clear[i] && clear[i + 1] && clear[i + 2])) kept.push(i, i + 1, i + 2);
+        if (kept.length < count) {
+          for (const name of Object.keys(geometry.attributes)) {
+            const from = geometry.getAttribute(name) as THREE.BufferAttribute;
+            const to = new (from.array.constructor as Float32ArrayConstructor)(kept.length * from.itemSize);
+            kept.forEach((corner, at) => { for (let k = 0; k < from.itemSize; k++) to[at * from.itemSize + k] = from.array[corner * from.itemSize + k]; });
+            geometry.setAttribute(name, new THREE.BufferAttribute(to, from.itemSize, from.normalized));
+          }
+        }
+        mesh.geometry = mergeVertices(geometry);
         mesh.geometry.computeVertexNormals();
-      });
+      }
       matchRest(loaded, gltf.scene);
       standFlat(loaded);
       loaded.scale.multiplyScalar(shoulder(gltf.scene) / shoulder(loaded));
       loaded.traverse((object) => {
         const mesh = object as THREE.Mesh;
-        if (mesh.isMesh) mesh.material = new THREE.MeshStandardMaterial({ color: 0xd9a48f, roughness: 0.75 });
+        // Skin: a soft highlight, and a warm sheen at grazing angles in place of the light that
+        // real skin lets through.
+        if (mesh.isMesh) mesh.material = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.5, sheen: 0.35, sheenColor: 0xff9a7a, sheenRoughness: 0.5 });
       });
       other = new THREE.Group().add(loaded);
     } catch (error) {

@@ -884,6 +884,21 @@ The woman, `medium`, no shirt, one short run each: walk 10.1 cm longest edge, ru
 10 ms; in one picture of the salsa a few points of the chest show through the shirt. Not looked
 at with her: cloth-cloth contact, `high`, how the hands and the bodice's edge look in the dances.
 
+The elf (`?character=elf`, `public/models/elf.fbx`: "Tetine Elfe v1.0" by Tetine, from
+BlendSwap, CC BY; the body without its own clothes, 22 000 vertices, stylised: long legs, thin
+limbs) needed nothing new. `medium`, one short run each: walk 8.9 cm, run 9.3, twist 9.9, salsa
+9.9, samba 9.1, freestyle 9.6, spin 9.5; 8.3 to 9.0 ms a frame. With the shirt: walk 8.9, salsa
+9.9, about 12 ms. Looked at standing only, with and without the shirt.
+
+How the loaded figures are drawn: neither file has a picture for the skin, only a colour for
+each material (skin, nails, brows, the parts of an eye). Those colours are written to the
+vertices before the vertices are joined, with their mid tones raised (as plain surface colours
+they are darker than what their own renderers showed), and one material draws everything: a soft
+highlight and a warm sheen at grazing angles. Two things a file does not carry are listed per
+figure (`FIGURES`): a picture that lies beside the model (the woman's iris), sampled at the
+vertices, and a material that is a clear shell given as solid (the elf's cornea), left out. Where
+a picture is clear its triangles are left out too. Looked at standing, from the front, only.
+
 ### Parts of the body that pass through one another
 
 The motions put a hand into a thigh, a forearm into the trunk. Measured as the distance of the
