@@ -855,15 +855,34 @@ triangle anywhere.
 
 ## Another figure in the character demo (2026-12-12)
 
-The Character choice (`?character=girl`) loads a second figure, rigged by Mixamo
-(`public/models/girl.fbx`), and starts the demo over with it in the page. The file is not in the
-repository: the model used ("Free Pack - Female Base Mesh" by PolyOne-Studio, from CGTrader) is
-under CGTrader's Royalty Free License, which does not allow passing it on as a file. The choice
-is shown only where a file is there. It has no motion of
-its own: the Xbot's clips and the dances are carried over bone by bone, as the dances already
-were to the Xbot. The figure is scaled so that its shoulders are at the Xbot's height, since the
-clothes are cut at heights measured there. What follows is what a body the motions were not made
-for brought up; none of it is set per figure, all is measured from the mesh and the skeleton.
+The Character choice (`?character=woman`) loads a second figure, rigged by Mixamo
+(`public/models/woman.fbx`: "Woman_model" by Bananaboy, from BlendSwap, CC BY), and starts the
+demo over with it in the page. It has no motion of its own: the Xbot's clips and the dances are
+carried over bone by bone, as the dances already were to the Xbot. The figure is scaled so that
+its shoulders are at the Xbot's height, since the clothes are cut at heights measured there.
+
+The measurements below were made on an earlier figure ("the new figure": a low-poly body of
+5 000 vertices, modelled on raised heels, whose licence did not allow the file in the
+repository). What follows is what a body the motions were not made for brought up; none of it is
+set per figure, all is measured from the mesh and the skeleton.
+
+### Loading a figure
+
+- An FBX has a vertex for every corner of every triangle: 86 000 for a skin of 14 000. They are
+  joined again on loading, since the skin is posed and collided with vertex by vertex.
+- The rest pose is matched to the Xbot's (`matchRest`). The motions are carried over as turns
+  from the rest pose, taken to be the same in both. The woman is rigged in an A pose: as loaded
+  she stood with her feet wide apart and her forearms forward. Each bone, from the hips out, is
+  turned the short way so that it points at its next bone as the Xbot's does.
+- The dress is cut around outlines of the body (`bodyRing`). An outline was the skin's vertices
+  within 2 cm of a height; on the low-poly figure, once its legs were turned, some directions
+  saw no vertex, the hem was cut through the leg and the collider threw it to the floor (edges
+  of 98 cm). The outline now also takes where the skin's triangles cross the height.
+
+The woman, `medium`, no shirt, one short run each: walk 10.1 cm longest edge, run 11.5, twist
+13.0, salsa 13.0, spin 10.9; 7.7 to 8.1 ms a frame. With the shirt: walk 10.1, salsa 12.9, about
+10 ms; in one picture of the salsa a few points of the chest show through the shirt. Not looked
+at with her: cloth-cloth contact, `high`, how the hands and the bodice's edge look in the dances.
 
 ### Parts of the body that pass through one another
 

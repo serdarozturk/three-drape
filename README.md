@@ -236,10 +236,9 @@ one the dress demo takes 11 ms a step at `high` and two sheets run at 0.87x (`do
   The dress's bodice is pinned to the skin, the skirt is free, and the character's meshes are the
   collider; the hands collide as mittens. A T-shirt sewn from two flat panels can be worn over
   it, and both garments can be cut by dragging across them.
-- The same clothes and motions go on a second figure with Mixamo's bones: put one at
-  `public/models/girl.fbx` and a Character choice appears. The one it was built with may not be
-  passed on, so none is in the repository or on the published page. Nothing is set by hand for
-  it: the neckline, the feet and the clearances below are measured from its mesh and skeleton.
+- The Character choice puts the same clothes and motions on a second figure, rigged by Mixamo
+  in an A pose. Nothing is set by hand for it: its rest pose is matched to the Xbot's, and the
+  neckline, the feet and the clearances below are measured from its mesh and skeleton.
 - A clip moves the body's parts through one another (a hand through a thigh by 6 to 10 cm in the
   twist), and more so on a body it was not made for. The colliders then meet inside the cloth
   and it is carried off. The demo corrects the pose before each step: the arms are opened where
@@ -331,3 +330,6 @@ research, cite their work:
 ```
 
 `public/models/Xbot.glb` is the Xbot model from the three.js examples (three.js is MIT licensed).
+`public/models/woman.fbx` is "Woman_model" by Bananaboy, from
+[BlendSwap](https://blendswap.com/blend/12423), under CC BY (3.0 in the download, 4.0 on its
+page); changed here: the body and eyes alone, scaled, rigged with Mixamo.
