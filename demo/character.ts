@@ -374,6 +374,85 @@ function buildDress(body: BodySample, shape: DressShape) {
 }
 
 /**
+ * Two shoulder straps for a dress: from its top edge in front, over the shoulder, to its top edge
+ * behind, lying on the skin. Each follows the outline of the trunk where the upright plane at
+ * `side` from the middle cuts it (`trunk` is the skin without the arms, `top` the dress's top row).
+ * They are drawn, not simulated: the caller lets them ride on the body as the pinned bodice does.
+ */
+function buildStraps(trunk: BodySample, top: ArrayLike<number>, side: number, width = 0.014) {
+  const { positions, triangles } = trunk;
+  const out: number[] = [], index: number[] = [];
+  let mz = 0;
+  for (let i = 0; i < top.length; i += 3) mz += top[i + 2] / (top.length / 3);
+  for (const x of [-side, side]) {
+    // Where the strap leaves the dress: the top row's vertex nearest to the plane, in front and behind.
+    const ends = [1, -1].map((face) => {
+      let best = -1;
+      for (let i = 0; i < top.length; i += 3) {
+        if ((top[i + 2] - mz) * face <= 0) continue;
+        if (best < 0 || Math.abs(top[i] - x) < Math.abs(top[best] - x)) best = i;
+      }
+      return best < 0 ? null : { y: top[best + 1], z: top[best + 2] };
+    });
+    const [front, back] = ends;
+    if (!front || !back) continue;
+    // The trunk's outline in that plane, above the dress: by direction about a point between the
+    // two ends (0 is forward, a quarter turn is up), the furthest skin.
+    const cy = Math.min(front.y, back.y) - 0.02, cz = 0.5 * (front.z + back.z);
+    const BINS = 48, radius = new Float32Array(BINS).fill(-1);
+    const see = (z: number, y: number) => {
+      const angle = Math.atan2(y - cy, z - cz);
+      if (angle < 0) return;
+      const bin = Math.min(BINS - 1, Math.floor((angle / Math.PI) * BINS));
+      radius[bin] = Math.max(radius[bin], Math.hypot(z - cz, y - cy));
+    };
+    const cross: number[] = [];
+    for (let t = 0; t < triangles.length; t += 3) {
+      cross.length = 0;
+      for (let k = 0; k < 3; k++) {
+        const a = 3 * triangles[t + k], b = 3 * triangles[t + ((k + 1) % 3)];
+        const xa = positions[a] - x, xb = positions[b] - x;
+        if (xa > 0 === xb > 0) continue;
+        const f = xa / (xa - xb);
+        cross.push(positions[a + 2] + f * (positions[b + 2] - positions[a + 2]), positions[a + 1] + f * (positions[b + 1] - positions[a + 1]));
+      }
+      if (cross.length < 4) continue;
+      const steps = Math.max(1, Math.ceil(Math.hypot(cross[2] - cross[0], cross[3] - cross[1]) / 0.004));
+      for (let step = 0; step <= steps; step++) see(cross[0] + ((cross[2] - cross[0]) * step) / steps, cross[1] + ((cross[3] - cross[1]) * step) / steps);
+    }
+    const from = Math.atan2(front.y - cy, front.z - cz), to = Math.atan2(back.y - cy, back.z - cz);
+    const line: number[] = [front.z, front.y];
+    for (let bin = 0; bin < BINS; bin++) {
+      const angle = ((bin + 0.5) / BINS) * Math.PI;
+      if (angle <= from + 0.06 || angle >= to - 0.06) continue;
+      // A direction in which no skin was seen takes the nearest one's.
+      let r = -1;
+      for (let reach = 0; reach < BINS && r < 0; reach++) r = Math.max(radius[Math.min(BINS - 1, bin + reach)], radius[Math.max(0, bin - reach)]);
+      if (r < 0) continue;
+      line.push(cz + (r + 0.004) * Math.cos(angle), cy + (r + 0.004) * Math.sin(angle));
+    }
+    line.push(back.z, back.y);
+    if (line.length < 8) continue;
+    // Smoothed twice, the ends held, so that a coarse skin does not show as corners in the strap.
+    for (let pass = 0; pass < 2; pass++) {
+      const was = line.slice();
+      for (let i = 2; i < line.length - 2; i++) line[i] = 0.25 * was[i - 2] + 0.5 * was[i] + 0.25 * was[i + 2];
+    }
+    const base = out.length / 3;
+    for (let i = 0; i < line.length; i += 2) out.push(x - 0.5 * width, line[i + 1], line[i], x + 0.5 * width, line[i + 1], line[i]);
+    for (let i = 0; i + 2 < line.length; i += 2) {
+      const a = base + i, b = a + 1, c = a + 2, d = a + 3;
+      index.push(a, c, b, b, c, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(Float32Array.from(out), 3));
+  geometry.setIndex(index);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+/**
  * A short-sleeved shirt made the way a real one is: a front and a back panel cut flat from the
  * same T-shaped pattern (the body and both sleeves in one piece, for a figure with the arms out to
  * the sides) and sewn together along the sides, under and over the sleeves and over the shoulders.
@@ -513,6 +592,13 @@ class Attachment {
     this.bones = stay.map((n) => this.bones[n]);
     this.inverses = stay.map((n) => this.inverses[n]);
     this.indices = stay.map((n) => this.indices[n]);
+  }
+
+  /** Write where the bones have the vertices now into `positions`. */
+  place(positions: Float32Array) {
+    this.indices.forEach((vertex, n) => {
+      this.point.fromArray(this.local, 3 * n).applyMatrix4(this.matrix(n)).toArray(positions, 3 * vertex);
+    });
   }
 
   /** Move the pins to where the bones are now. */
@@ -931,6 +1017,8 @@ export async function run(ui: Widget) {
     blade: false,
     cut: () => {},
     shirt: query.get('shirt') === '1',
+    // The dress's cut: 'classic' (strapless, matte) or 'slip' (shoulder straps, satin).
+    style: query.get('style') === 'slip' ? 'slip' : 'classic',
     mirror: query.get('mirror') !== '0',
   };
   let current = actions[settings.animation] ?? actions.idle;
@@ -1199,6 +1287,31 @@ export async function run(ui: Widget) {
   // cloth is stiff for its weight (see README, "Stability"), so the dress is softer than the sheet.
   const materialSettings = { density: 0.3, stretchStiffness: 6, areaStiffness: 12, bendStiffness: 1.5e-3, friction: 0.3 };
   const dressMaterial = new THREE.MeshStandardMaterial({ color: 0xc8423c, roughness: 0.75, side: THREE.DoubleSide });
+  // Satin: mostly a mirror of what is around it, so it gets a room to mirror (the scene itself
+  // has none: its light is a sky and a sun).
+  let room: THREE.Texture | null = null;
+  const finish = async () => {
+    const satin = settings.style === 'slip';
+    if (satin && !room) {
+      const { RoomEnvironment } = await import('three/addons/environments/RoomEnvironment.js');
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      room = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+    }
+    dressMaterial.metalness = satin ? 0.8 : 0;
+    dressMaterial.roughness = satin ? 0.34 : 0.75;
+    dressMaterial.envMap = satin ? room : null;
+    dressMaterial.envMapIntensity = 1.1;
+    dressMaterial.needsUpdate = true;
+  };
+  // The slip dress's shoulder straps: drawn only, riding on the drawn figure's skin.
+  let straps: { mesh: THREE.Mesh; attachment: Attachment } | null = null;
+  const dropStraps = () => {
+    if (!straps) return;
+    scene.remove(straps.mesh);
+    straps.mesh.geometry.dispose();
+    straps = null;
+  };
   let cloth: DrapeCloth | null = null;
   // What is drawn; the simulated mesh itself is hidden.
   let surface: SmoothSurface | null = null;
@@ -1505,6 +1618,7 @@ export async function run(ui: Widget) {
         dress!.faces = cut.faces;
         if (pins !== pinned) {
           underBodice.show(); // the bodice is open now: the body is seen through the cut
+          dropStraps(); // and its straps hold nothing
           const stays = new Set(pins);
           dress!.pinned = pins;
           attachment!.keep((v) => stays.has(v));
@@ -1870,6 +1984,7 @@ export async function run(ui: Widget) {
       surface?.dispose();
       surface = null;
     }
+    dropStraps();
     if (shirt) {
       drape.removeCloth(shirt.cloth);
       scene.remove(shirt.cloth.mesh);
@@ -1913,6 +2028,26 @@ export async function run(ui: Widget) {
       surface = new SmoothSurface(mesh, settings.smooth);
       mesh.visible = false;
       scene.add(surface.mesh);
+      await finish();
+      if (settings.style === 'slip' && !settings.shirt && HELD_ROWS === Infinity) {
+        // Half way from the neck's foot to the shoulder joint, on the figure that is drawn.
+        shown.updateMatrixWorld(true);
+        const inner = new THREE.Vector3(), outer = new THREE.Vector3();
+        shown.traverse((object) => {
+          if (/LeftShoulder$/.test(object.name)) object.getWorldPosition(inner);
+          if (/LeftArm$/.test(object.name)) object.getWorldPosition(outer);
+        });
+        const trunk = sampleBody(skinned(shown), /(Spine\d?|Neck|Shoulder)$/);
+        const cut = buildStraps(trunk, (geometry.getAttribute('position').array as Float32Array).subarray(0, 3 * settings.segments), 0.5 * (Math.abs(inner.x) + Math.abs(outer.x)));
+        const count = cut.getAttribute('position').count;
+        if (count) {
+          const worn = new THREE.Mesh(cut, dressMaterial);
+          worn.castShadow = worn.receiveShadow = true;
+          worn.frustumCulled = false;
+          scene.add(worn);
+          straps = { mesh: worn, attachment: new Attachment(Array.from({ length: count }, (_, i) => i), cut.getAttribute('position').array, trunk) };
+        }
+      }
       if (settings.shirt) {
         const arm = new THREE.Vector3();
         actor.traverse((object) => { if (/LeftArm$/.test(object.name)) object.getWorldPosition(arm); });
@@ -2137,10 +2272,24 @@ export async function run(ui: Widget) {
     windControl.updateDisplay();
   });
   const mirrorSwitch = toggle('Reflection', settings.mirror, (on) => mirrorControl.setValue(on));
-  const COLORS = ['#c8423c', '#2f6f9f', '#3f8f5f', '#d9a441', '#3a3a44'];
-  const color = swatches('Dress', COLORS, COLORS[0], (picked) => {
+  const COLORS = ['#c8423c', '#2f6f9f', '#3f8f5f', '#b17302', '#3a3a44'];
+  const GOLD = COLORS[3];
+  const color = swatches('Dress', COLORS, settings.style === 'slip' ? GOLD : COLORS[0], (picked) => {
     dressMaterial.color.set(picked);
     colorControl.updateDisplay();
+  });
+  if (settings.style === 'slip') dressMaterial.color.set(GOLD);
+  // The cut: the strapless dress, or a slip dress (shoulder straps, satin; gold unless another
+  // colour was picked for it).
+  const style = choice('Style', ['Classic', 'Slip'], settings.style === 'slip' ? 'Slip' : 'Classic', (picked) => {
+    const was = settings.style === 'slip' ? GOLD : COLORS[0], now = picked === 'Slip' ? GOLD : COLORS[0];
+    settings.style = picked === 'Slip' ? 'slip' : 'classic';
+    if (`#${dressMaterial.color.getHexString()}` === was) {
+      dressMaterial.color.set(now);
+      color.set(now);
+      colorControl.updateDisplay();
+    }
+    rebuild();
   });
   const cutAction = action('Cut the clothes', () => settings.cut());
   const pauseAction = action('Pause', () => {
@@ -2217,7 +2366,7 @@ export async function run(ui: Widget) {
   choices.className = clothes.className = 'choices';
   buttons.className = 'actions';
   choices.append(character.element, motion.element, dance.element, quality.element);
-  clothes.append(color.element, length.element, shirtSwitch.element, shirtColor.element);
+  clothes.append(color.element, style.element, length.element, shirtSwitch.element, shirtColor.element);
   buttons.append(cutAction.element, pauseAction.element, resetAction.element, wind.element, mirrorSwitch.element, advancedSwitch.element);
   ui.controls.append(choices, clothes, buttons);
 
@@ -2361,6 +2510,13 @@ export async function run(ui: Widget) {
         `frame     ${smoothed.toFixed(1)} ms  (${drape.lastSubsteps} substeps x ${drape.params.iterations} iterations)\n` +
         `sim rate  ${(fps.cloth * drape.lastSubsteps * drape.params.dt).toFixed(2)}x real time`;
       status.textContent = `${drape.backend === 'webgpu' ? 'WebGPU' : 'CPU'} · ${fps.cloth.toFixed(0)} cloth updates/s`;
+    }
+    if (straps) {
+      shown.updateMatrixWorld(true);
+      const at = straps.mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      straps.attachment.place(at.array as Float32Array);
+      at.needsUpdate = true;
+      straps.mesh.geometry.computeVertexNormals();
     }
     renderer.render(scene, camera);
   });

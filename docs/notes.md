@@ -968,3 +968,23 @@ freestyle 7.9, spin 17 to 23. 7.5 to 9 ms a frame on both.
   drawn and can show.
 - Not looked at with the new figure: cloth-cloth contact, `high`, a cut through the bodice.
 
+## A slip dress (2026-12-12)
+
+The Style choice (`?style=slip`) is the same dress with shoulder straps and a satin finish, gold
+unless another colour is picked. Nothing in it is a garment file: it is cut around whichever
+figure is on, as the classic dress is.
+
+- The straps are drawn, not simulated. Each follows the outline of the trunk (the skin without
+  the arms) where an upright plane cuts it, half way from the neck's foot to the shoulder joint,
+  from the dress's top edge in front over the shoulder to its top edge behind. Its vertices ride
+  on the drawn figure's skin as the pinned bodice rides on the simulated one's. They go when a
+  cut opens the bodice, and are not made under a shirt.
+- Satin is a metal-like surface (metalness 0.8, roughness 0.34), which shows what is around it
+  and the scene has only a sky and a sun; the dress alone is given a room to mirror.
+- The cloth is the same, so the numbers are: the Xbot's walk 7.6 cm, the woman's walk 10.1, run
+  11.5, twist 13.0, the elf's walk 8.9, run 9.3, salsa 9.9; 8 to 9 ms a frame.
+
+Looked at from the front, standing and in one pose of the salsa. Not looked at: from behind,
+with a cut, the straps in the dances with the arms overhead. The skirt keeps the classic flare;
+the dresses this was modelled on ("Gold Dresses" on BlendSwap) hang straight and have finer
+folds than 1 800 simulated vertices give.

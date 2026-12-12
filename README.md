@@ -240,6 +240,8 @@ one the dress demo takes 11 ms a step at `high` and two sheets run at 0.87x (`do
   one of them in an A pose. Nothing is set by hand for them: the rest pose is matched to the
   Xbot's, and the neckline, the feet and the clearances below are measured from each mesh and
   skeleton.
+- The Style choice turns the dress into a slip dress: shoulder straps laid over whichever
+  figure is on, and gold satin.
 - A clip moves the body's parts through one another (a hand through a thigh by 6 to 10 cm in the
   twist), and more so on a body it was not made for. The colliders then meet inside the cloth
   and it is carried off. The demo corrects the pose before each step: the arms are opened where
