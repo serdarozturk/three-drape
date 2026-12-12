@@ -13,7 +13,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { ConvexHull } from 'three/addons/math/ConvexHull.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { action, choice, slider, swatches, toggle } from './panel';
+import { action, choice, slider, swatches, toggle, type Control } from './panel';
 import { Drape, SmoothSurface, cutAlong, splitEdges, layerGarments, type DrapeCloth } from '../src/index';
 
 /** Body parts the dress is fitted around; arms and hands are left out. */
@@ -616,6 +616,28 @@ export interface Widget {
   status: HTMLElement;
   controls: HTMLElement;
 }
+
+/**
+ * `?tour=1`: the demo plays itself, for a recording. A shot is who wears what, the motion, the
+ * wind, how long, and the camera from one place to another (where it is, then what it looks at).
+ * A shot of another figure starts the demo over, so where the tour is lives out here.
+ */
+interface TourShot {
+  figure: string; style: 'classic' | 'slip'; shirt?: boolean; play: string; seconds: number;
+  wind?: [number, number]; from: number[]; to: number[]; caption?: string; cut?: boolean;
+}
+const TOUR: TourShot[] = [
+  { figure: 'elf', style: 'slip', play: 'salsa', seconds: 8, from: [0.3, 1.45, 1.1, 0, 1.3, 0], to: [1.3, 1.2, 2.6, 0, 0.95, 0], caption: 'A dress simulated live, in the browser' },
+  { figure: 'elf', style: 'slip', play: 'idle', seconds: 6, wind: [0, 8], from: [-1.6, 1.1, 2.4, 0, 0.9, 0], to: [-0.9, 1.0, 2.0, 0, 0.85, 0], caption: 'Wind' },
+  { figure: 'xbot', style: 'classic', shirt: true, play: 'idle', seconds: 2.5, cut: true, from: [0.5, 1.3, 2.4, 0, 1.1, 0], to: [0, 1.2, 2.1, 0, 1.1, 0], caption: 'Cut it open' },
+  { figure: 'xbot', style: 'classic', shirt: true, play: 'walk', seconds: 4, wind: [0, 3], from: [0, 1.2, 2.1, 0, 1.1, 0], to: [1.0, 1.1, 2.8, 0, 0.95, 0], caption: 'Cut it open' },
+  { figure: 'xbot', style: 'classic', shirt: true, play: 'run', seconds: 4, wind: [3, 3], from: [1.0, 1.1, 2.8, 0, 0.95, 0], to: [-0.9, 1.0, 2.7, 0, 0.95, 0], caption: 'Cut it open' },
+  { figure: 'xbot', style: 'classic', play: 'walk', seconds: 4, wind: [2, 2], from: [0, 1.0, 3.0, 0, 0.9, 0], to: [0.8, 1.0, 2.7, 0, 0.9, 0], caption: 'Cut around any figure' },
+  { figure: 'woman', style: 'classic', play: 'walk', seconds: 4, wind: [2, 2], from: [0.8, 1.0, 2.7, 0, 0.9, 0], to: [1.4, 1.1, 2.2, 0, 0.9, 0], caption: 'Cut around any figure' },
+  { figure: 'elf', style: 'classic', play: 'run', seconds: 5, wind: [3, 3], from: [1.4, 1.1, 2.2, 0, 0.9, 0], to: [-1.2, 0.7, 2.4, 0, 0.9, 0], caption: 'Cut around any figure' },
+  { figure: 'woman', style: 'slip', play: 'salsa', seconds: 8, from: [-1.5, 0.6, 3.0, 0, 0.9, 0], to: [1.3, 1.3, 2.9, 0, 0.95, 0], caption: 'three-drape' },
+];
+let tourShot = -1; // not begun
 
 export async function run(ui: Widget) {
   const { stage, stats, status } = ui;
@@ -1820,7 +1842,13 @@ export async function run(ui: Widget) {
     let path = [nodes[0]], longest: number[] = [];
     for (let i = 1; i < nodes.length; i++) {
       const way = walk(path[path.length - 1], (v) => v === nodes[i], 10);
-      if (way) path.push(...way.slice(1));
+      // Where the cloth curls (a hem lying on the belly) the stroke meets its edges out of order
+      // on the screen, and the way to the next point goes back over the path. A cut does not pass
+      // a vertex twice (the two sides stayed joined by it): it goes on from where it was before.
+      if (way) for (const v of way.slice(1)) {
+        const before = path.indexOf(v);
+        if (before >= 0) path.length = before + 1; else path.push(v);
+      }
       else {
         if (path.length > longest.length) longest = path;
         path = [nodes[i]];
@@ -2489,6 +2517,105 @@ export async function run(ui: Widget) {
   }
   await rebuild(); // here, not earlier: it steps the simulation (see the end of rebuild)
   started = true;
+  const tour = async () => {
+    controls.enabled = false;
+    guide.hidden = zoomButtons.hidden = true; // nothing to drag or zoom while it plays
+    guide.style.display = zoomButtons.style.display = notice.style.display = 'none'; // nor a note about the clothes being made
+    // `?tour=3` begins at the third shot.
+    if (tourShot < 0) tourShot = Math.min(TOUR.length - 1, Math.max(0, Math.round(Number(query.get('tour')) || 1) - 1));
+    // The camera goes with the figure: a dance carries it about the floor and out of the picture.
+    let hips: THREE.Object3D | undefined;
+    shown.traverse((object) => { if (/Hips$/.test(object.name)) hips ??= object; });
+    const follow = new THREE.Vector3(), now = new THREE.Vector3();
+    let following = false;
+    const caption = document.createElement('div');
+    caption.style.cssText = 'position:absolute;left:24px;bottom:24px;font:600 20px/1.2 system-ui,sans-serif;color:#fff;text-shadow:0 1px 14px #000,0 0 3px #000;pointer-events:none;opacity:0;transition:opacity .5s';
+    if (query.get('captions') !== '0') stage.appendChild(caption);
+    const wait = (seconds: number) => new Promise((resolve) => setTimeout(resolve, 1000 * seconds));
+    const made = async () => {
+      await wait(0.1);
+      while (building || settling || frozen || rebuildAgain) await wait(0.05);
+    };
+    /** Press what a visitor would: the button of a choice that reads `label`, unless it is on. */
+    const press = (control: Control<string>, label: string) => {
+      const button = Array.from(control.element.querySelectorAll('button')).find((each) => each.textContent?.toLowerCase() === label);
+      if (button && button.getAttribute('aria-pressed') !== 'true') button.click();
+    };
+    const place = (at: number[], cut = false) => {
+      if (hips) {
+        hips.getWorldPosition(now).setY(0);
+        if (cut || !following) follow.copy(now); else follow.lerp(now, 0.06);
+        following = true;
+      }
+      camera.position.set(at[0], at[1], at[2]).add(follow);
+      controls.target.set(at[3], at[4], at[5]).add(follow);
+      camera.lookAt(controls.target);
+    };
+    /** The camera from one place to the other and the wind from one speed to the other, eased. */
+    const film = (shot: TourShot, seconds = shot.seconds) => new Promise<void>((resolve) => {
+      const begun = performance.now(), at = new Array<number>(6);
+      const frame = (now: number) => {
+        if (over) return resolve();
+        const t = Math.min(1, (now - begun) / (1000 * seconds)), eased = t * t * (3 - 2 * t);
+        for (let i = 0; i < 6; i++) at[i] = shot.from[i] + (shot.to[i] - shot.from[i]) * eased;
+        place(at);
+        if (shot.wind) {
+          settings.windX = shot.wind[0] + (shot.wind[1] - shot.wind[0]) * eased;
+          wind.set(settings.windX);
+        }
+        if (t < 1) requestAnimationFrame(frame); else resolve();
+      };
+      requestAnimationFrame(frame);
+    });
+    /** Scissors down the front of the shirt: from the neck's opening to under its hem, as a stroke on the screen. */
+    const scissors = async () => {
+      shown.updateMatrixWorld(true);
+      const neck = new THREE.Vector3(), point = new THREE.Vector3();
+      shown.traverse((object) => { if (/Neck$/.test(object.name)) object.getWorldPosition(neck); });
+      // Kept as parts of the picture: the page may be scrolled while the stroke is drawn.
+      const stroke: number[][] = [];
+      for (let i = 0; i <= 60; i++) {
+        point.set(neck.x, neck.y + 0.1 + (WAIST - 0.32 - neck.y - 0.1) * (i / 60), neck.z + 0.12).project(camera);
+        stroke.push([0.5 * (point.x + 1), 0.5 * (1 - point.y)]);
+      }
+      const onScreen = () => {
+        const canvas = renderer.domElement.getBoundingClientRect();
+        return stroke.map(([x, y]) => [canvas.left + x * canvas.width, canvas.top + y * canvas.height]);
+      };
+      for (let i = 2; i <= stroke.length; i += 2) {
+        traceLine.setAttribute('points', onScreen().slice(0, i).map((each) => each.join(',')).join(' '));
+        await wait(0.012);
+      }
+      const { path, splits } = bladePath(onScreen(), 'shirt');
+      traceLine.setAttribute('points', '');
+      if (path.length > 1) await cutDress(path, 'shirt', splits);
+    };
+    while (tourShot < TOUR.length && !over) {
+      const shot = TOUR[tourShot];
+      if (!figures.includes(shot.figure)) { tourShot++; continue; }
+      if (shot.figure !== figure) return press(character, shot.figure); // the demo starts over and goes on from here
+      caption.style.opacity = '0';
+      if (!shot.wind) wind.set((settings.windX = 0));
+      press(style, shot.style);
+      if (!!shot.shirt !== settings.shirt) shirtSwitch.element.querySelector('button')?.click();
+      await made();
+      await pick(shot.play);
+      place(shot.from, true);
+      caption.textContent = shot.caption ?? '';
+      caption.style.opacity = shot.caption ? '1' : '0';
+      if (shot.cut) {
+        await film(shot);
+        await scissors();
+        await wait(0.6);
+      } else await film(shot);
+      tourShot++;
+    }
+    caption.remove();
+    notice.style.display = ''; // the hint and the zoom buttons stay away: a recording may still be running
+    controls.enabled = true;
+    controls.update();
+  };
+  if (query.get('tour')) void tour();
   renderer.setAnimationLoop((time: number) => {
     countFps();
     schedule.frame = performance.now();

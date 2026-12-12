@@ -988,3 +988,11 @@ Looked at from the front, standing and in one pose of the salsa. Not looked at: 
 with a cut, the straps in the dances with the arms overhead. The skirt keeps the classic flare;
 the dresses this was modelled on ("Gold Dresses" on BlendSwap) hang straight and have finer
 folds than 1 800 simulated vertices give.
+
+## A cut over a curled edge (2026-12-12)
+
+A stroke down the front of the shirt left its two halves joined at the hem. The hem lay curled on
+the belly, so the stroke met the hem's edge on the screen before the edge above it; the way from
+one point of the cut to the next then went back over the path (…, a, b, a, b, hem), and the
+halves stayed joined by one vertex just above the hem. A cut's path now never passes a vertex
+twice: where the way comes back to one, the path goes on from there.
